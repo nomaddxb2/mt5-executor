@@ -60,25 +60,25 @@ TF_SECONDS = {"M1": 60, "M5": 300, "M15": 900, "M30": 1800, "H1": 3600, "H4": 14
 AI_LENSES = {
     "Momentum": {
         "weights": {"trend": 0.50, "momentum": 0.30, "breakout": 0.15, "meanrev": 0.05},
-        "symbols": ["BTCUSD", "XAUUSD", "EURUSD"],
+        "symbols": ["BTCUSD", "XAUUSD"],
         "riskPct": 0.35, "maxPositions": 2, "minConfidence": 0.22,
         "atrSl": 1.6, "atrTp": 2.8, "maxSpreadAtr": 0.25,
     },
     "Mean Reversion": {
         "weights": {"trend": 0.10, "momentum": 0.15, "breakout": 0.10, "meanrev": 0.65},
-        "symbols": ["XAUUSD", "EURUSD"],
+        "symbols": ["XAUUSD", "BTCUSD"],
         "riskPct": 0.30, "maxPositions": 2, "minConfidence": 0.20,
         "atrSl": 1.4, "atrTp": 2.2, "maxSpreadAtr": 0.22,
     },
     "Risk Guardian": {
         "weights": {"trend": 0.35, "momentum": 0.15, "breakout": 0.15, "meanrev": 0.35},
-        "symbols": ["BTCUSD", "XAUUSD", "EURUSD"],
+        "symbols": ["BTCUSD", "XAUUSD"],
         "riskPct": 0.20, "maxPositions": 1, "minConfidence": 0.30,
         "atrSl": 1.8, "atrTp": 3.0, "maxSpreadAtr": 0.15,
     },
     "Macro Scout": {
         "weights": {"trend": 0.45, "momentum": 0.20, "breakout": 0.25, "meanrev": 0.10},
-        "symbols": ["XAUUSD", "EURUSD", "BTCUSD"],
+        "symbols": ["XAUUSD", "BTCUSD"],
         "riskPct": 0.30, "maxPositions": 2, "minConfidence": 0.24,
         "atrSl": 1.7, "atrTp": 3.2, "maxSpreadAtr": 0.25,
     },
@@ -90,7 +90,7 @@ AI_LENSES = {
     },
     "Portfolio Chair": {
         "weights": {"trend": 0.30, "momentum": 0.25, "breakout": 0.25, "meanrev": 0.20},
-        "symbols": ["BTCUSD", "XAUUSD", "EURUSD"],
+        "symbols": ["BTCUSD", "XAUUSD"],
         "riskPct": 0.30, "maxPositions": 2, "minConfidence": 0.20,
         "atrSl": 1.8, "atrTp": 3.2, "maxSpreadAtr": 0.25,
     },
@@ -127,8 +127,8 @@ MQL5_105_SPEC = {
     "config": {
         "enabled": True,
         "mode": "hft",
-        "symbols": ["GOLD_mini"],
-        "focusSymbols": ["GOLD_mini"],
+        "symbols": ["XAUUSD"],
+        "focusSymbols": ["XAUUSD"],
         "baseLot": 0.01,
         "slPoints": 4000,
         "trailPoints": 500,
@@ -191,6 +191,47 @@ def _base(symbol: str) -> str:
     if s.endswith("C") and len(s) > 3 and s[:-1].endswith(("USD", "EUR", "GBP", "JPY", "AUD", "NZD", "CAD", "CHF", "XAU", "XAG", "BTC", "ETH")):
         return s[:-1]
     return s
+
+
+ALLOWED_SYMBOLS = ("XAUUSD", "BTCUSD")
+
+
+def _canon_symbol(value: Any) -> Optional[str]:
+    raw = str(value or "").strip().upper()
+    if not raw:
+        return None
+    token = re.sub(r"[^A-Z0-9]", "", raw)
+    if not token:
+        return None
+    if token.startswith("XAG"):
+        return None
+    if token.startswith("XAU") or token.startswith("GOLD"):
+        return "XAUUSD"
+    if token.startswith("BTC") or token.startswith("XBT") or token == "BITCOIN":
+        return "BTCUSD"
+    return None
+
+
+def _allowed_symbols(values: Any, fallback: Any = None) -> List[str]:
+    out: List[str] = []
+    for value in (values or []):
+        canon = _canon_symbol(value)
+        if canon and canon not in out:
+            out.append(canon)
+    if not out and fallback:
+        out = _allowed_symbols(fallback, None)
+    if not out:
+        out = list(ALLOWED_SYMBOLS)
+    return out
+
+
+def _sanitize_arena_config(cfg: Dict[str, Any], fallback: Any = None) -> Dict[str, Any]:
+    clean = dict(cfg or {})
+    symbols = _allowed_symbols(clean.get("symbols"), fallback)
+    focus = _allowed_symbols(clean.get("focusSymbols"), symbols)
+    clean["symbols"] = symbols[:6]
+    clean["focusSymbols"] = focus[:4]
+    return clean
 
 
 def flip_lot(step: int, base: float = 0.01) -> float:
@@ -1390,8 +1431,8 @@ class AIAgent:
             cfg = {
                 "enabled": True,
                 "mode": "balanced",
-                "symbols": list(lens["symbols"]),
-                "focusSymbols": list(lens["symbols"])[:2],
+                "symbols": _allowed_symbols(lens["symbols"]),
+                "focusSymbols": _allowed_symbols(lens["symbols"])[:2],
                 "riskPct": lens["riskPct"],
                 "maxPositions": lens["maxPositions"],
                 "minConfidence": lens["minConfidence"],
@@ -1439,7 +1480,7 @@ class AIAgent:
                 "useBrain": bool(model.get("useBrain", True)),
                 "magic": int(model.get("magic") or ARENA_START_MAGIC),
                 "weights": dict(model.get("weights") or DEFAULT_WEIGHTS),
-                "config": dict(model.get("config") or {}),
+                "config": _sanitize_arena_config(model.get("config") or {}, ["XAUUSD", "BTCUSD"]),
             })
         specs.append({
             "id": BEST_TRADER_SPEC["id"],
@@ -1451,7 +1492,7 @@ class AIAgent:
             "useBrain": False,
             "magic": BEST_TRADER_SPEC["magic"],
             "weights": {"trend": 0.55, "momentum": 0.15, "breakout": 0.25, "meanrev": 0.05},
-            "config": dict(BEST_TRADER_SPEC["config"]),
+            "config": _sanitize_arena_config(BEST_TRADER_SPEC["config"], ["XAUUSD"]),
         })
         specs.append({
             "id": MQL5_105_SPEC["id"],
@@ -1463,7 +1504,7 @@ class AIAgent:
             "useBrain": False,
             "magic": MQL5_105_SPEC["magic"],
             "weights": dict(DEFAULT_WEIGHTS),
-            "config": dict(MQL5_105_SPEC["config"]),
+            "config": _sanitize_arena_config(MQL5_105_SPEC["config"], ["XAUUSD"]),
         })
         return specs
 
@@ -1570,12 +1611,28 @@ class AIAgent:
                 closed = self._arena_close(creds, magics, state)
                 arena["lastCommand"] = {"command": command, "closed": closed, "at": _iso()}
                 if command == "reset":
-                    arena["previous"] = {"models": arena.get("models") or {}, "archivedAt": _iso()}
+                    arena["previous"] = {"cleared": True, "archivedAt": _iso()}
                     arena["models"] = {}
                     arena["leaderboard"] = []
                     arena["startedAt"] = _iso()
                     arena["startingEquity"] = None
                     arena["cycle"] = 0
+                    arena["telegramBoardAt"] = 0
+                    arena["telegramAnalyticsAt"] = 0
+                    state["positions"] = []
+                    state["closed"] = []
+                    state["decisions"] = []
+                    state["thoughts"] = []
+                    state["stats"] = dict(ZERO_STATS)
+                    state["thesis"] = None
+                    state["market"] = []
+                    state["equityCurve"] = []
+                    state["aiPnl"] = 0
+                    state["floating"] = 0
+                    state["cycle"] = 0
+                    state["startingEquity"] = None
+                    state["peakEquity"] = None
+                    state["startedAt"] = _iso()
             state["commandAck"] = command
             cfg = dict(cfg)
             cfg.pop("command", None)
@@ -1680,6 +1737,12 @@ class AIAgent:
                         int(best.get("losses") or 0),
                         int(best.get("breakeven") or 0),
                     ))
+                comp = row.get("compounding") or {}
+                lines.append("   📈 Compound %s · risk x%.2f · recovery %s" % (
+                    ("%+.2f%%" % float(comp.get("gainPct") or 0)) if comp.get("active") else "idle",
+                    float(comp.get("multiplier") or 1.0),
+                    "active" if row.get("recoveryActive") else "standby",
+                ))
                 lines.append("")
             self._arena_notify(account_id, "leaderboard", "\n".join(lines))
             arena["telegramBoardAt"] = time.time()
@@ -1871,6 +1934,8 @@ class AIAgent:
         positions = data.get("positions") or []
         by_magic: Dict[int, List[Dict[str, Any]]] = {}
         for record in positions:
+            if not _canon_symbol(record.get("symbol")):
+                continue
             by_magic.setdefault(int(record.get("magic") or 0), []).append(record)
         order_details: Dict[int, Dict[str, Any]] = {}
         missing_orders = [record.get("ticket") for record in positions if not record.get("stopLoss") or not record.get("takeProfit")]
@@ -1906,9 +1971,9 @@ class AIAgent:
                     item["openedAt"] = detail["openedAt"]
                 item["source"] = "mt5"
                 merged.append(item)
-            mstate["closed"] = merged[-100:]
-            stats = compute_stats(merged, float(mstate.get("startingEquity") or arena.get("startingEquity") or 0))
-            analytics = build_trade_analytics(merged)
+            mstate["closed"] = [r for r in merged if _canon_symbol(r.get("symbol"))][-100:]
+            stats = compute_stats(mstate["closed"], float(mstate.get("startingEquity") or arena.get("startingEquity") or 0))
+            analytics = build_trade_analytics(mstate["closed"])
             mstate["stats"] = stats
             mstate["analytics"] = analytics
             realized = round(sum(float(r.get("pnl") or 0) for r in merged), 2)
@@ -1986,6 +2051,7 @@ class AIAgent:
                 },
                 "recovery": s.get("recovery") or {},
                 "recoveryActive": bool((s.get("recovery") or {}).get("active")),
+                "compounding": (s.get("komz") or {}).get("compounding") or {},
                 "positions": len(s.get("positions") or []),
                 "cycle": int(s.get("cycle") or 0),
                 "running": bool(s.get("running")),
@@ -2031,7 +2097,7 @@ class AIAgent:
             state["aiModel"] = None
         magic = int((model or {}).get("magic") or cfg.get("magic") or MQL5_105_SPEC["magic"])
         state["magic"] = magic
-        symbol = str((cfg.get("symbols") or MQL5_105_SPEC["config"]["symbols"])[0])
+        symbol = _allowed_symbols(cfg.get("symbols"), MQL5_105_SPEC["config"]["symbols"])[0]
         base_lot = float(cfg.get("baseLot") or 0.01)
         sl_points = int(cfg.get("slPoints") or 4000)
         trail_points = int(cfg.get("trailPoints") or 500)
@@ -2447,8 +2513,8 @@ class AIAgent:
         komz_state["flipMode"] = bool(flip)
         komz_state["profitMode"] = bool(profit)
         weights = state.get("weights") or dict(DEFAULT_WEIGHTS)
-        symbols = [str(s).upper() for s in (cfg.get("symbols") or [])][:6]
-        focus = [str(s).upper() for s in (cfg.get("focusSymbols") or [])][:4]
+        symbols = _allowed_symbols(cfg.get("symbols"), ALLOWED_SYMBOLS)[:6]
+        focus = _allowed_symbols(cfg.get("focusSymbols"), symbols)[:4]
         focus_set = {_base(s) for s in focus}
         state["focusSymbols"] = focus
         komz_state["focusSymbols"] = focus
@@ -2490,7 +2556,19 @@ class AIAgent:
             self.pool.connect(creds)
             info = self.pool.account(creds) or {}
             all_positions = self.pool.positions(creds) or []
-            ai_positions = [p for p in all_positions if int(p.get("magic") or 0) == magic]
+            ai_positions = [
+                p for p in all_positions
+                if int(p.get("magic") or 0) == magic and _canon_symbol(p.get("symbol"))
+            ]
+            foreign = [
+                p for p in all_positions
+                if int(p.get("magic") or 0) == magic and not _canon_symbol(p.get("symbol"))
+            ]
+            for p in foreign:
+                try:
+                    self.pool.close_position(creds, {"ticket": p.get("ticket"), "comment": taker})
+                except Exception:
+                    pass
             for sym in symbols:
                 tfs: Dict[str, List[Dict[str, Any]]] = {}
                 tfs_list = ("M1", "M5", "M15", "H1") if flip else ("M5", "M15", "H1")
@@ -2574,6 +2652,8 @@ class AIAgent:
 
         for old in previous:
             if str(old.get("ticket")) in current_tickets:
+                continue
+            if not _canon_symbol(old.get("symbol")):
                 continue
             pnl = 0.0
             res: Dict[str, Any] = {}
@@ -2949,10 +3029,18 @@ class AIAgent:
             "pairs": {k: {"lot": float(v.get("lot") or 0.01), "step": int(v.get("step") or 0), "deficit": round(float(v.get("deficit") or 0), 2)} for k, v in (fr.get("pairs") or {}).items()},
         }
         start_equity = float(state.get("startingEquity") or equity or 0)
+        comp_gain = ((equity / start_equity) - 1.0) if start_equity > 0 and equity > 0 else 0.0
+        comp_mult = 1.0
+        if comp_gain > 0 and not recovery_active:
+            comp_mult = _clamp(1.0 + comp_gain * 0.5, 1.0, 1.5)
         komz_state["compounding"] = {
-            "active": bool(start_equity and equity > start_equity),
+            "active": comp_mult > 1.0,
             "startingEquity": round(start_equity, 2),
-            "gainPct": round(((equity / start_equity) - 1.0) * 100.0, 2) if start_equity else 0.0,
+            "equity": round(float(equity or 0), 2),
+            "gainPct": round(comp_gain * 100.0, 2),
+            "multiplier": round(comp_mult, 3),
+            "maxMultiplier": 1.5,
+            "blockedByRecovery": bool(recovery_active),
         }
         members = [str(m.get("label") or m.get("id") or "model") for m in ((komz_state.get("council") or {}).get("members") or [])]
         if not members:
@@ -3006,7 +3094,7 @@ class AIAgent:
         komz_state["jobs"] = jobs
         if int(state.get("cycle") or 0) % 20 == 0:
             state["thoughts"].append({"at": _iso(), "text": "Model jobs live: %s" % " · ".join("%s %s" % (j["role"], j["model"]) for j in jobs)})
-        risk_pct = float(params.get("riskPct", 0.5)) * risk_mult
+        risk_pct = float(params.get("riskPct", 0.5)) * risk_mult * comp_mult
 
         loss_streak = 0
         for closed in reversed(state.get("closed") or []):

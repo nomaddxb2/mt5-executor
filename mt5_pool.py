@@ -23,7 +23,7 @@ DEFAULT_DEVIATION = int(os.environ.get("MT5_DEVIATION", "30"))
 WATCHLIST = [
     s.strip().upper()
     for s in os.environ.get(
-        "MT5_WATCHLIST", "EURUSD,XAUUSD,BTCUSD,GBPUSD,USDJPY,US30,NAS100"
+        "MT5_WATCHLIST", "XAUUSD,BTCUSD"
     ).split(",")
     if s.strip()
 ]
