@@ -110,7 +110,7 @@ BEST_TRADER_SPEC = {
         "riskPct": 0.35, "maxPositions": 1, "minConfidence": 0.30, "maxDailyLossPct": 2.0,
         "dryRun": False, "komz": False, "flipMode": False, "h1Trend": True,
         "h1MinScore": 0.55, "h1Confidence": 0.55, "h1SlMult": 1.5, "h1TpMult": 3.0,
-        "cooldownSec": 600, "timeStopHours": 36,
+        "cooldownSec": 0, "timeStopHours": 36, "continuous": True,
     },
 }
 
@@ -840,6 +840,19 @@ def analyze_symbol(symbol: str, tfs: Dict[str, List[Dict[str, Any]]], quote: Dic
     elif patterns:
         reasons.append("Pattern conflict: %s" % ", ".join("%s %s" % (p.get("name"), p.get("side")) for p in patterns[:2]))
 
+    continuous = bool(params.get("continuous"))
+    if continuous and (not side or confidence < threshold):
+        if score > 0:
+            side = "buy"
+        elif score < 0:
+            side = "sell"
+        else:
+            side = "buy" if trend_dir > 0 else "sell"
+        confidence = max(threshold, min(0.55, max(abs(score), 0.25)))
+        hold_reason = ""
+        reasons.append("Continuous mode: fallback %s bias (score %+.3f, trend %s, regime %s)" % (
+            side.upper(), score, trend_txt, regime))
+
     if not side or confidence < threshold:
         hold_reason = "Confidence %.2f below threshold %.2f" % (confidence, threshold)
         side = None
@@ -864,7 +877,7 @@ def analyze_symbol(symbol: str, tfs: Dict[str, List[Dict[str, Any]]], quote: Dic
         if side:
             flow_alignment = flow_score if side == "buy" else -flow_score
             confidence = _clamp(confidence + flow_alignment * 0.10 * float(flow.get("quality") or 0.5), 0.0, 1.0)
-            if flow_alignment < -0.30:
+            if flow_alignment < -0.30 and not continuous:
                 hold_reason = "Orderflow opposes %s: %s" % (side.upper(), flow.get("pressure") or "heavy opposite pressure")
                 side = None
             elif flow_alignment > 0.15:
@@ -1443,11 +1456,12 @@ class AIAgent:
                 "atrSl": lens["atrSl"],
                 "atrTp": lens["atrTp"],
                 "maxSpreadAtr": lens["maxSpreadAtr"],
-                "cooldownSec": 300,
+                "cooldownSec": 0,
                 "timeStopHours": 24,
                 "allowedPatterns": allowed,
                 "minPatternScore": 0.20 if role != "Risk Guardian" else 0.35,
                 "aiDecisionInterval": 300,
+                "continuous": True,
             }
             magic = ARENA_START_MAGIC + (int(hashlib.sha1(seat.encode("utf-8")).hexdigest()[:6], 16) % 4000)
             while magic in used_magics:
@@ -2549,6 +2563,12 @@ class AIAgent:
             state["cooldownUntil"] = time.time() + 30
             command = None
 
+        continuous = bool(cfg.get("continuous"))
+        params["continuous"] = continuous
+        if continuous:
+            params["cooldownSec"] = min(float(params.get("cooldownSec", 180)), 5)
+        state["continuous"] = continuous
+
         info = {}
         ai_positions: List[Dict[str, Any]] = []
         market: Dict[str, Any] = {}
@@ -3277,11 +3297,11 @@ class AIAgent:
             if sym in open_symbols:
                 continue
             allowed_patterns = cfg.get("allowedPatterns")
-            if allowed_patterns and str(cand.get("patternName") or "") not in allowed_patterns:
+            if not continuous and allowed_patterns and str(cand.get("patternName") or "") not in allowed_patterns:
                 continue
-            if float(cand.get("patternScore") or 0) < float(cfg.get("minPatternScore") or 0):
+            if not continuous and float(cand.get("patternScore") or 0) < float(cfg.get("minPatternScore") or 0):
                 continue
-            if cfg.get("h1Trend") and str(cand.get("timeframe") or "") != "H1":
+            if not continuous and cfg.get("h1Trend") and str(cand.get("timeframe") or "") != "H1":
                 continue
             price = float(cand.get("price") or 0)
             if flip and _base(sym) in recent_losses:
@@ -3301,9 +3321,11 @@ class AIAgent:
             if now < cooldown_until:
                 continue
             last_at = float((state.get("lastTradeAt") or {}).get(sym) or 0)
-            if now - last_at < float(params.get("cooldownSec", 180)):
+            if not continuous and now - last_at < float(params.get("cooldownSec", 180)):
                 continue
-            if profit:
+            if continuous and now - last_at < 2.0:
+                continue
+            if profit and not continuous:
                 if not recovery_active and (loss_streak >= 2 or today_trades >= 4):
                     break
                 if not cand.get("validatedPattern"):
@@ -3341,6 +3363,13 @@ class AIAgent:
                 if tp_dist <= 0:
                     tp_dist = max(atr_v * float(params.get("atrTp") or 2.0), sl_dist * 1.5)
                 plan = plan_recovery_entry(float(rec.get("targetUsd") or 0), price, sl_dist, tp_dist, spec, equity, lots, atr_v)
+                if not plan.get("ok") and continuous:
+                    plan = {
+                        "ok": True,
+                        "lots": lots,
+                        "tpDist": max(tp_dist, sl_dist * 1.5),
+                        "reason": "continuous fallback sizing",
+                    }
                 if not plan.get("ok"):
                     key = "%s:recovery" % _base(sym)
                     last_note = float((state.get("lastRiskHoldAt") or {}).get(key) or 0)
@@ -3415,8 +3444,9 @@ class AIAgent:
                     })
                     state.setdefault("lastRiskHoldAt", {})[sym] = now
                 continue
+            is_fallback = bool(continuous and not str(cand.get("patternName") or ""))
             review = None
-            if model and model.get("kind") == "ai" and use_brain and not flip:
+            if model and model.get("kind") == "ai" and use_brain and not flip and not is_fallback:
                 last_ai = float(state.get("lastAiDecisionAt") or 0)
                 ai_cooldown = float(state.get("aiCooldownUntil") or 0)
                 decision_interval = float(cfg.get("aiDecisionInterval") or 300)
@@ -3488,7 +3518,7 @@ class AIAgent:
                                 "⚠️ %s · %s\n🧠 model unavailable or rate limited; deterministic lens stays armed."
                             ) % (state.get("modelName") or "AI model", state.get("modelRole") or "AI"))
                             state["telegramOffline"] = True
-            elif use_brain and reviews_done < 2 and not flip:
+            elif use_brain and reviews_done < 2 and not flip and not is_fallback:
                 reviews_done += 1
                 try:
                     review = self.brain.review_entry(account_id, cfg, state, cand, market, info, progress=progress)
