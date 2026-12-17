@@ -2509,10 +2509,10 @@ class AIAgent:
             params["cooldownSec"] = max(float(params.get("cooldownSec") or 300), 300)
             params["timeStopHours"] = 4.0
             params["maxSpreadAtr"] = 0.12
-            params["atrSl"] = 1.2
-            params["atrTp"] = 2.4
-            params["trailAt"] = 1.0
-            params["trailDistance"] = 0.8
+            params["atrSl"] = 1.0
+            params["atrTp"] = 0.7
+            params["trailAt"] = 0.35
+            params["trailDistance"] = 0.25
             if not state.get("profitModeStartAt"):
                 state["profitModeStartAt"] = _iso()
         if cfg.get("minConfidence") is not None and not profit:
@@ -2852,11 +2852,11 @@ class AIAgent:
                 rec_target = float(entry.get("recoveryTarget") or 0)
                 sensible = 0.0
                 if entry.get("recovery") and rec_target > 0:
-                    sensible = rec_target
+                    sensible = min(rec_target, max(risk_amt * 0.35, 0.15))
                 elif planned_p > 0:
-                    sensible = max(planned_p * 0.5, risk_amt * 0.6)
+                    sensible = max(planned_p * 0.25, risk_amt * 0.25, 0.10)
                 elif risk_amt > 0:
-                    sensible = risk_amt * 0.75
+                    sensible = max(risk_amt * 0.25, 0.10)
                 if sensible > 0 and live_profit >= sensible:
                     close_reason = "Sensible profit: +$%.2f reached target $%.2f" % (live_profit, sensible)
             if close_reason and not dry:
