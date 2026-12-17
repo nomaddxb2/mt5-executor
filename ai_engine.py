@@ -2854,13 +2854,9 @@ class AIAgent:
                 planned_p = abs(float(entry.get("plannedProfit") or 0))
                 risk_amt = abs(float(entry.get("riskAmount") or 0))
                 rec_target = float(entry.get("recoveryTarget") or 0)
-                sensible = 0.0
-                if entry.get("recovery") and rec_target > 0:
-                    sensible = min(rec_target, max(risk_amt * 0.35, 0.15))
-                elif planned_p > 0:
-                    sensible = max(planned_p * 0.25, risk_amt * 0.25, 0.10)
-                elif risk_amt > 0:
-                    sensible = max(risk_amt * 0.25, 0.10)
+                # Profit target scales with lot size: 0.01 lot -> $0.50, 0.02 -> $1.00, and up.
+                pos_vol = float(entry.get("volume") or pos.get("volume") or 0.01)
+                sensible = max(0.10, round(pos_vol * 50.0, 2))
                 if sensible > 0 and live_profit >= sensible:
                     close_reason = "Sensible profit: +$%.2f reached target $%.2f" % (live_profit, sensible)
             if close_reason and not dry:
