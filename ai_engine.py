@@ -3461,6 +3461,32 @@ class AIAgent:
             actual_risk = risk_per_lot * lots
             risk_cap = max(0.0, equity * (0.05 if (flip or recovery_active) else 0.02))
             if actual_risk > risk_cap:
+                # Keep the competitor in the market: tighten the stop so min/sized lots fit
+                # the risk cap instead of sitting out the cycle.
+                try:
+                    spec_sym = spec or {}
+                    tv = float(spec_sym.get("tickValue") or 1.0)
+                    ts = float(spec_sym.get("tickSize") or 0.00001)
+                    pt = float(spec_sym.get("point") or ts or 0.00001)
+                    stop_lvl = float(spec_sym.get("stopsLevel") or 0)
+                    spread_v = max(abs(float(row.get("ask") or 0) - float(row.get("bid") or 0)), pt)
+                    min_dist = max(stop_lvl * pt, spread_v * 2.0, pt * 2.0) * 1.05
+                    usd_per_price_v = (tv / ts) if ts else 100000.0
+                    fit_dist = (risk_cap * 0.95) / max(lots * usd_per_price_v, 1e-9)
+                    if fit_dist >= min_dist and fit_dist > 0:
+                        old_sl_dist = max(sl_dist, 1e-9)
+                        side_v = str(cand.get("side") or "").lower()
+                        sl = price - fit_dist if side_v == "buy" else price + fit_dist
+                        cand["sl"] = round(sl, _digits(price))
+                        tp_old = float(cand.get("tp") or 0)
+                        if tp_old > 0:
+                            tp_dist_new = abs(tp_old - price) * (fit_dist / old_sl_dist)
+                            cand["tp"] = round(price + tp_dist_new if side_v == "buy" else price - tp_dist_new, _digits(price))
+                        sl_dist = fit_dist
+                        actual_risk = sl_dist * usd_per_price_v * lots
+                except Exception:
+                    pass
+            if actual_risk > risk_cap:
                 last_risk = float((state.get("lastRiskHoldAt") or {}).get(sym) or 0)
                 if now - last_risk > 300:
                     state["decisions"].append({
