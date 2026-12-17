@@ -1002,21 +1002,90 @@ class TerminalPool:
         if tick is None or not tick.ask:
             raise Mt5Error("No tick for %s" % symbol, "symbol_unavailable")
         price = tick.ask if side == "buy" else tick.bid
+        sl_in = float(payload.get("stopLoss") or payload.get("sl") or 0)
+        tp_in = float(payload.get("takeProfit") or payload.get("tp") or 0)
+        sl, tp = self._fit_stops(symbol, side, float(price), sl_in, tp_in, float(tick.bid or 0), float(tick.ask or 0))
         request = {
             "action": mt5.TRADE_ACTION_DEAL,
             "symbol": symbol,
             "volume": volume,
             "type": mt5.ORDER_TYPE_BUY if side == "buy" else mt5.ORDER_TYPE_SELL,
             "price": float(price),
-            "sl": float(payload.get("stopLoss") or payload.get("sl") or 0),
-            "tp": float(payload.get("takeProfit") or payload.get("tp") or 0),
+            "sl": sl,
+            "tp": tp,
             "deviation": int(payload.get("deviation") or DEFAULT_DEVIATION),
             "magic": int(payload.get("magic") or 0),
             "comment": str(payload.get("comment") or "mt5-bridge")[:31],
             "type_time": mt5.ORDER_TIME_GTC,
         }
-        result = self._send(request)
-        return {"order": self._order_result(result, symbol, side, volume, price), "mode": "live"}
+        try:
+            result = self._send(request)
+        except Mt5Error as e:
+            # Broker minimum stop distance is not always exposed in trade_stops_level.
+            # A rejected stop must never block a live entry: fall back to an unstoppered
+            # market order and let the engine manage SL/TP virtually.
+            details = e.details if isinstance(getattr(e, "details", None), dict) else {}
+            retcode = int(details.get("retcode") or 0)
+            text = str(e).lower()
+            stop_rejected = retcode in (10016, 10017) or "invalid stops" in text or "invalid stop" in text
+            if not stop_rejected or (sl == 0 and tp == 0):
+                raise
+            request["sl"] = 0.0
+            request["tp"] = 0.0
+            request["comment"] = str(payload.get("comment") or "mt5-bridge")[:24] + "-ns"
+            result = self._send(request)
+            sl = 0.0
+            tp = 0.0
+        out = self._order_result(result, symbol, side, volume, price)
+        out["requestedStops"] = {"sl": sl_in, "tp": tp_in}
+        out["appliedStops"] = {"sl": sl, "tp": tp}
+        return {"order": out, "mode": "live"}
+
+    def _fit_stops(self, symbol: str, side: str, price: float, sl: float, tp: float, bid: float, ask: float) -> tuple:
+        """Clamp SL/TP to the broker's minimum stop distance and reject wrong-side values."""
+        if price <= 0:
+            return 0.0, 0.0
+        try:
+            info = mt5.symbol_info(symbol)
+        except Exception:
+            info = None
+        digits = 5
+        point = 0.00001
+        stops_level = 0
+        freeze_level = 0
+        if info is not None:
+            d = info._asdict()
+            digits = int(d.get("digits") or 5)
+            point = float(d.get("point") or 0.00001)
+            stops_level = int(d.get("trade_stops_level") or 0)
+            freeze_level = int(d.get("trade_freeze_level") or 0)
+        spread = abs(float(ask or 0) - float(bid or 0))
+        # Many brokers enforce a spread-relative buffer even when stops_level reports 0.
+        min_dist = max(abs(stops_level) * point, abs(freeze_level) * point, spread * 2.0, point * 2.0)
+        out_sl, out_tp = 0.0, 0.0
+        if sl > 0:
+            if side == "buy":
+                if sl >= price - min_dist:
+                    if sl >= price:
+                        sl = price - min_dist
+                    sl = min(sl, price - min_dist)
+                out_sl = round(sl, digits)
+            else:
+                if sl <= price + min_dist:
+                    if sl <= price:
+                        sl = price + min_dist
+                    sl = max(sl, price + min_dist)
+                out_sl = round(sl, digits)
+        if tp > 0:
+            if side == "buy":
+                if tp <= price + min_dist:
+                    tp = 0.0
+                out_tp = round(tp, digits) if tp > 0 else 0.0
+            else:
+                if tp >= price - min_dist:
+                    tp = 0.0
+                out_tp = round(tp, digits) if tp > 0 else 0.0
+        return out_sl, out_tp
 
     def close_position(self, credentials: Dict[str, Any], payload: Dict[str, Any]) -> Dict[str, Any]:
         self._ensure(credentials)
@@ -1068,15 +1137,52 @@ class TerminalPool:
         rows = mt5.positions_get(ticket=ticket) or []
         pos = rows[0]._asdict() if rows else {}
         symbol = pos.get("symbol") or payload.get("symbol")
+        side = "buy" if int(pos.get("type") or 0) == getattr(mt5, "POSITION_TYPE_BUY", 0) else "sell"
+        tick = self._tick(symbol) if symbol else None
+        price = float(payload.get("price") or (getattr(tick, "bid", 0) if side == "buy" else getattr(tick, "ask", 0)) or 0)
+        cur_sl = float(pos.get("sl") or 0)
+        cur_tp = float(pos.get("tp") or 0)
+        want_sl = float(payload.get("stopLoss") or payload.get("sl") or 0)
+        want_tp = float(payload.get("takeProfit") or payload.get("tp") or 0)
+        if price > 0 and symbol:
+            try:
+                fit_sl, fit_tp = self._fit_stops(
+                    symbol, side, price, want_sl, want_tp,
+                    float(getattr(tick, "bid", 0) or 0), float(getattr(tick, "ask", 0) or 0),
+                )
+            except Exception:
+                fit_sl, fit_tp = want_sl, want_tp
+            # Keep the existing stop when the broker would reject the requested one.
+            if want_sl > 0 and fit_sl == 0:
+                fit_sl = cur_sl
+            if want_tp > 0 and fit_tp == 0:
+                fit_tp = cur_tp
+            want_sl, want_tp = fit_sl, fit_tp
         request = {
             "action": mt5.TRADE_ACTION_SLTP,
             "position": ticket,
-            "sl": float(payload.get("stopLoss") or payload.get("sl") or 0),
-            "tp": float(payload.get("takeProfit") or payload.get("tp") or 0),
+            "sl": want_sl,
+            "tp": want_tp,
         }
         if symbol:
             request["symbol"] = symbol
-        result = self._send(request)
+        try:
+            result = self._send(request)
+        except Mt5Error as e:
+            retcode = int((e.details or {}).get("retcode") or 0) if isinstance(getattr(e, "details", None), dict) else 0
+            if (retcode in (10016, 10017) or "invalid stops" in str(e).lower()) and (want_sl != cur_sl or want_tp != cur_tp):
+                # Broker refused the move; keep the prior stops rather than erroring out.
+                return {
+                    "position": {
+                        "ticket": ticket,
+                        "stopLoss": _num(cur_sl, 5) or None,
+                        "takeProfit": _num(cur_tp, 5) or None,
+                        "retcode": retcode,
+                        "kept": True,
+                    },
+                    "mode": "live",
+                }
+            raise
         rows = mt5.positions_get(ticket=ticket) or []
         pos = rows[0]._asdict() if rows else {}
         return {

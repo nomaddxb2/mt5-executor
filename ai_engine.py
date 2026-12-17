@@ -2835,6 +2835,30 @@ class AIAgent:
                 close_reason = "Time stop: position open %.1fh" % age_h
             elif not hedge_leg and row.get("side") and row.get("side") != side and float(row.get("confidence") or 0) >= (max(0.20, float(params.get("threshold", 0.05))) if flip else max(0.45, float(params.get("threshold", 0.40)))):
                 close_reason = "Opposite signal: %s confidence %.2f" % (row.get("side").upper(), float(row.get("confidence") or 0))
+            if not close_reason and not dry and not hedge_leg:
+                # Virtual stop: brokers reject tight stops or strip them on a no-stop fallback,
+                # so enforce the engine's own SL on the live price.
+                stop_ref = float(entry.get("sl") or pos.get("stopLoss") or 0)
+                if stop_ref > 0 and price > 0:
+                    hit_stop = (side == "buy" and price <= stop_ref) or (side == "sell" and price >= stop_ref)
+                    if hit_stop:
+                        close_reason = "Stop loss (virtual): price %.5f crossed %.5f" % (price, stop_ref)
+            if not close_reason and not dry and not hedge_leg:
+                # Sensible-profit exit: big-lot recovery or continuous entries bank the win
+                # once floating profit covers the recovery target or a solid multiple of risk.
+                live_profit = float(pos.get("profit") or 0)
+                planned_p = abs(float(entry.get("plannedProfit") or 0))
+                risk_amt = abs(float(entry.get("riskAmount") or 0))
+                rec_target = float(entry.get("recoveryTarget") or 0)
+                sensible = 0.0
+                if entry.get("recovery") and rec_target > 0:
+                    sensible = rec_target
+                elif planned_p > 0:
+                    sensible = max(planned_p * 0.5, risk_amt * 0.6)
+                elif risk_amt > 0:
+                    sensible = risk_amt * 0.75
+                if sensible > 0 and live_profit >= sensible:
+                    close_reason = "Sensible profit: +$%.2f reached target $%.2f" % (live_profit, sensible)
             if close_reason and not dry:
                 res: Dict[str, Any] = {}
                 with self._locked():
