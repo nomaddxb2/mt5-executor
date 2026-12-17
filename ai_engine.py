@@ -1682,11 +1682,15 @@ class AIAgent:
             mstate["startedAt"] = mstate.get("startedAt") or _iso()
             model["state"] = mstate
             arena["models"][spec["id"]] = model
+            def _save_model(mstate_now, m=model):
+                self._arena_save(state, m, mstate_now)
+                # Post after every model so the board updates while the cycle is still running.
+                self._post(account_id, state)
             try:
                 if spec["kind"] == "mq5-105":
-                    self._run_105(row_for_model, model=model, post=lambda s, m=model: self._arena_save(state, m, s))
+                    self._run_105(row_for_model, model=model, post=_save_model)
                 else:
-                    self.run_account(row_for_model, model=model, post=lambda s, m=model: self._arena_save(state, m, s))
+                    self.run_account(row_for_model, model=model, post=_save_model)
             except Exception as e:
                 mstate["error"] = str(e)
                 mstate["running"] = False
