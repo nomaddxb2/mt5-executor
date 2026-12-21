@@ -244,79 +244,44 @@ class TerminalPool:
         self._symbol_rows_cache = None
         self._symbol_rows_at = 0.0
         started = time.time()
-        # Fast account switch: reuse running terminal via mt5.login instead
-        # of shutdown/restart (restart per switch = IPC timeouts + minutes).
-        try:
-            if mt5.initialize(path=TERMINAL_PATH, timeout=10000, portable=True):
-                if mt5.login(int(credentials.get("login")), password=str(credentials.get("password") or ""), server=str(credentials.get("server") or "")):
-                    ai = mt5.account_info(); ti = mt5.terminal_info()
-                    if ai is not None and str(ai.login) == str(credentials.get("login")) and ti is not None and bool(getattr(ti, "trade_allowed", False)):
-                        self.current = dict(credentials); self.connected_at = time.time()
-                        print("[mt5-pool] fast switch ok server=%s" % credentials.get("server"), flush=True)
-                        return {"connected": True, "mode": "live", "login": str(credentials.get("login")),
-                                "server": credentials.get("server"),
-                                "latencyMs": int((time.time() - started) * 1000),
-                                "terminal": self._terminal_info()}
-                print("[mt5-pool] fast switch failed error=%s" % (mt5.last_error(),), flush=True)
-        except Exception as exc:
-            print("[mt5-pool] fast switch exception=%s" % exc, flush=True)
-        try:
-            mt5.shutdown()
-        except Exception:
-            pass
         timeout_ms = int(os.environ.get("MT5_CONNECT_TIMEOUT_MS", "30000"))
         last_code, last_message = -1, "unknown"
-        ok = False
-        print("[mt5-pool] attach login=%s server=%s timeout=%sms" % (key[0], key[1], timeout_ms), flush=True)
-        # Attach to the terminal that the warm workflow already started.
-        try:
-            ok = mt5.initialize(path=TERMINAL_PATH, timeout=timeout_ms, portable=True)
-            print("[mt5-pool] initialize=%s error=%s" % (ok, mt5.last_error()), flush=True)
-        except Exception as exc:
-            print("[mt5-pool] initialize exception=%s" % exc, flush=True)
-            ok = False
-        if ok:
-            ai = mt5.account_info()
-            ti = mt5.terminal_info()
-            same_login = ai is not None and str(ai.login) == str(credentials.get("login"))
-            same_server = ai is not None and str(ai.server or "").lower() == str(credentials.get("server") or "").lower()
-            trading = ti is not None and bool(getattr(ti, "trade_allowed", False))
-            if not (same_login and same_server and trading):
-                ok = False
-                try:
-                    mt5.shutdown()
-                except Exception:
-                    pass
-        # Restart the terminal with an explicit startup config that enables AutoTrading.
+        def _direct():
+            """Initialize with explicit login/server (same route mt5_boot
+            proves works). Attach-only + mt5.login hangs IPC on some
+            brokers (JustMarkets generic terminal)."""
+            try:
+                ok = mt5.initialize(path=TERMINAL_PATH, login=int(credentials.get("login")),
+                                    password=str(credentials.get("password") or ""),
+                                    server=str(credentials.get("server") or ""),
+                                    timeout=timeout_ms, portable=True)
+            except Exception as exc:
+                print("[mt5-pool] direct initialize exception=%s" % exc, flush=True)
+                return False
+            print("[mt5-pool] direct initialize=%s error=%s" % (ok, mt5.last_error()), flush=True)
+            if not ok:
+                return False
+            ai = mt5.account_info(); ti = mt5.terminal_info()
+            print("[mt5-pool] account=%s server=%s trade_allowed=%s connected=%s" % (
+                getattr(ai, "login", None), getattr(ai, "server", None),
+                getattr(ti, "trade_allowed", None), getattr(ti, "connected", None)), flush=True)
+            return ai is not None and str(ai.login) == str(credentials.get("login"))
+        ok = _direct()
         if not ok:
-            print("[mt5-pool] attach failed, restarting terminal", flush=True)
+            try: mt5.shutdown()
+            except Exception: pass
+            print("[mt5-pool] direct failed, restarting terminal with experts config", flush=True)
             ok = self._restart_with_experts(credentials)
             print("[mt5-pool] restart result=%s" % ok, flush=True)
-        for attempt in range(2):
-            if ok:
-                break
-            ok = mt5.initialize(
-                path=TERMINAL_PATH,
-                login=int(credentials.get("login")),
-                password=str(credentials.get("password")),
-                server=str(credentials.get("server")),
-                timeout=timeout_ms,
-                portable=True,
-            )
-            if ok:
-                ti = mt5.terminal_info()
-                if ti is not None and not bool(getattr(ti, "trade_allowed", False)):
-                    ok = self._restart_with_experts(credentials)
-                break
-            error = mt5.last_error()
-            if error:
-                last_code, last_message = error
-            try:
-                mt5.shutdown()
-            except Exception:
-                pass
-            if attempt < 1:
-                time.sleep(3)
+            if not ok:
+                try: mt5.shutdown()
+                except Exception: pass
+                ok = _direct()
+                if not ok:
+                    error = mt5.last_error()
+                    if error: last_code, last_message = error
+                    try: mt5.shutdown()
+                    except Exception: pass
         if not ok:
             raise Mt5Error(
                 "MT5 initialize failed: %s" % last_message,
@@ -1484,12 +1449,7 @@ class TerminalPool:
                 if mt5.initialize(path=TERMINAL_PATH, timeout=15000, portable=True):
                     ai = mt5.account_info()
                     ti = mt5.terminal_info()
-                    if (
-                        ai is not None
-                        and str(ai.login) == str(credentials.get("login"))
-                        and ti is not None
-                        and bool(getattr(ti, "trade_allowed", False))
-                    ):
+                    if ai is not None and str(ai.login) == str(credentials.get("login")):
                         return True
                     mt5.shutdown()
             except Exception:
