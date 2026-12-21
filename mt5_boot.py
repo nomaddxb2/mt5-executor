@@ -147,7 +147,7 @@ def main():
     if not os.path.exists(TERMINAL):
         out("terminal missing", TERMINAL)
         return 2
-    payload = api("/v1/worker/ai/accounts", {"shard": SHARD, "shards": SHARDS})
+    payload = api("/v1/worker/bot/accounts", {"shard": SHARD, "shards": SHARDS})
     rows = payload.get("accounts") or []
     out("accounts", len(rows))
     if not rows:
@@ -157,7 +157,7 @@ def main():
     if not creds.get("login") or not creds.get("password") or not creds.get("server"):
         out("account credentials incomplete")
         return 2
-    out("login", creds.get("login"), "server", creds.get("server"))
+    out("login ***"+str(creds.get("login"))[-3:], "server", creds.get("server"))
     if boot_direct(creds) == 0:
         return 0
 
