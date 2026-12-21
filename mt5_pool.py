@@ -282,11 +282,23 @@ class TerminalPool:
                     getattr(ai, "login", None), getattr(ai, "server", None),
                     getattr(ti, "trade_allowed", None)), flush=True)
                 if ai is not None and str(ai.login) == str(credentials.get("login")):
-                    self.current = dict(credentials); self.connected_at = time.time()
-                    return {"connected": True, "mode": "live", "login": str(credentials.get("login")),
-                            "server": credentials.get("server"),
-                            "latencyMs": int((time.time() - started) * 1000),
-                            "terminal": self._terminal_info()}
+                    if ti is not None and bool(getattr(ti, "trade_allowed", False)):
+                        self.current = dict(credentials); self.connected_at = time.time()
+                        return {"connected": True, "mode": "live", "login": str(credentials.get("login")),
+                                "server": credentials.get("server"),
+                                "latencyMs": int((time.time() - started) * 1000),
+                                "terminal": self._terminal_info()}
+                    # Logged in but AutoTrading off: restart with experts
+                    # config (AllowLiveTrading=1), then attach again.
+                    print("[mt5-pool] AutoTrading off, restarting with experts config", flush=True)
+                    try: mt5.shutdown()
+                    except Exception: pass
+                    if self._restart_with_experts(credentials):
+                        self.current = dict(credentials); self.connected_at = time.time()
+                        return {"connected": True, "mode": "live", "login": str(credentials.get("login")),
+                                "server": credentials.get("server"),
+                                "latencyMs": int((time.time() - started) * 1000),
+                                "terminal": self._terminal_info()}
             print("[mt5-pool] attach failed error=%s" % (mt5.last_error(),), flush=True)
         except Exception as exc:
             print("[mt5-pool] attach exception=%s" % exc, flush=True)
@@ -1484,7 +1496,7 @@ class TerminalPool:
                 if mt5.initialize(path=TERMINAL_PATH, timeout=15000, portable=True):
                     ai = mt5.account_info()
                     ti = mt5.terminal_info()
-                    if ai is not None and str(ai.login) == str(credentials.get("login")):
+                    if ai is not None and str(ai.login) == str(credentials.get("login")) and ti is not None and bool(getattr(ti, "trade_allowed", False)):
                         return True
                     mt5.shutdown()
             except Exception:
