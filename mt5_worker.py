@@ -160,6 +160,7 @@ BOT2_MAGIC = 770002
 BOT_MAGICS = {k:v["magic"] for k,v in MODELS.items()}
 BOT_TIMEFRAMES = {"bot1":"M15","bot2":"M5","axiom":"M5","m27":"M15","lightning":"H1","rr13":"M15"}
 BOT_CYCLE_COUNT = 0
+_BOT_CACHE = {}  # account_id -> (ts, hist, closes)
 
 def _iso_now():
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -203,7 +204,16 @@ def bot_cycle(pool: TerminalPool) -> None:
                     if cfg.get("enabledAt"): sess_start = datetime.fromisoformat(str(cfg["enabledAt"]).replace("Z","+00:00"))
                 except Exception: pass
                 realized = 0.0; realized_today = 0.0
-                hist = pool.history(creds, {"from": min(day_start,sess_start).isoformat(), "to": now.isoformat(), "magic": bot_magic, "limit": 500})
+                _cached = _BOT_CACHE.get(account_id)
+                if _cached and time.time() - _cached[0] < 30:
+                    hist, closes = _cached[1], _cached[2]
+                else:
+                    hist = pool.history(creds, {"from": min(day_start,sess_start).isoformat(), "to": now.isoformat(), "magic": bot_magic, "limit": 500})
+                    try:
+                        closes = [float(r["close"]) for r in pool.rates(creds, symbol_req, BOT_TIMEFRAMES.get(bot_model,"M15"), 60)]
+                    except Exception:
+                        closes = []
+                    _BOT_CACHE[account_id] = (time.time(), hist, closes)
                 for d in hist.get("deals") or []:
                     if int(d.get("entry") or 0) != 0:
                         amt = (float(d.get("profit") or 0) + float(d.get("commission") or 0) + float(d.get("swap") or 0)) / _scale
@@ -218,18 +228,6 @@ def bot_cycle(pool: TerminalPool) -> None:
                     last_closed_ticket = d.get("ticket")
                     last_closed_profit = (float(d.get("profit") or 0) + float(d.get("commission") or 0) + float(d.get("swap") or 0)) / _scale
                     break
-                closes = []
-                try:
-                    closes = [float(r["close"]) for r in pool.rates(creds, symbol_req, BOT_TIMEFRAMES.get(bot_model,"M15"), 60)]
-                except Exception:
-                    last_closed_ticket = None; last_closed_profit = None
-                for d in hist.get("deals") or []:
-                    if int(d.get("entry") or 0) == 0: continue
-                    if str(d.get("symbol") or "").upper() != str(broker_symbol).upper(): continue
-                    last_closed_ticket = d.get("ticket")
-                    last_closed_profit = (float(d.get("profit") or 0) + float(d.get("commission") or 0) + float(d.get("swap") or 0)) / _scale
-                    break
-                closes = []
                 cfg2=dict(cfg); cfg2["sessionBaselineRealized"]=None; cfg2["_contractSize"]=((float(pr[0].get("tickValue") or 0)/float(pr[0].get("tickSize") or 0))/_scale) if pr[0].get("tickValue") and pr[0].get("tickSize") else (float(pr[0].get("contractSize") or 1)/_scale); cfg2["_volumeMin"]=pr[0].get("volumeMin"); cfg2["_volumeStep"]=pr[0].get("volumeStep"); cfg2["_volumeMax"]=pr[0].get("volumeMax"); cfg2["_currencyScale"]=_scale; cfg2["_lastClosedTicket"]=last_closed_ticket; cfg2["_lastClosedProfit"]=last_closed_profit; decision = decide_model(bot_model, positions, price, cfg2, state, realized, closes=closes)
                 action = decision.get("action")
                 if action == "open" and not DRY_RUN:
@@ -316,6 +314,11 @@ def snapshot_loop(pool: TerminalPool) -> None:
             continue
         index = (index + 1) % len(items)
         account_id, creds = items[index]
+        # Never switch terminal account just for a snapshot: switching
+        # blocks bot cycles (POOL_LOCK) and causes IPC timeouts.
+        cur = getattr(pool, "current", None) or {}
+        if str(cur.get("login")) != str(creds.get("login")) or str(cur.get("server")) != str(creds.get("server")):
+            continue
         push_snapshot(pool, account_id, creds)
 
 
