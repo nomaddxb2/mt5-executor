@@ -124,6 +124,9 @@ def process(pool: TerminalPool, claimed: Dict[str, Any]) -> None:
     try:
         if not creds:
             raise Mt5Error("Missing credentials for job", "credential_error")
+        cur = getattr(pool, "current", None) or {}
+        if op in ("snapshot", "connect", "info", "positions", "prices", "status", "symbols", "history") and cur.get("login") and str(cur.get("login")) != str(creds.get("login")):
+            raise Mt5Error("Terminal busy with bot account; snapshot job skipped to avoid account switch", "terminal_busy")
         with POOL_LOCK:
             result = execute(pool, job, creds)
         if op == "snapshot":
@@ -179,6 +182,11 @@ def bot_cycle(pool: TerminalPool) -> None:
         if not account_id or account_id in seen: continue
         seen.add(account_id)
         try:
+            try:
+                api("/v1/worker/bot/state", body={"accountId": account_id, "userId": row.get("userId"),
+                    "state": dict(state, status="connecting", error=None, lastCycleAt=_iso_now())}, timeout=15)
+            except Exception:
+                pass
             symbol_req = cfg.get("symbol") or "BTCUSDm"
             _m=str(cfg.get("botModel") or "bot1").lower(); bot_model=_m if _m in BOT_MAGICS else "bot1"
             bot_magic = BOT_MAGICS[bot_model]
