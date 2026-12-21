@@ -266,6 +266,17 @@ class TerminalPool:
                 getattr(ai, "login", None), getattr(ai, "server", None),
                 getattr(ti, "trade_allowed", None), getattr(ti, "connected", None)), flush=True)
             return ai is not None and str(ai.login) == str(credentials.get("login"))
+        # Mirror mt5_boot exactly: kill any leftover terminal first.
+        # Attaching initialize() to a terminal left running by boot hangs
+        # IPC on JustMarkets; a fresh terminal + direct login works.
+        try: mt5.shutdown()
+        except Exception: pass
+        try:
+            subprocess.run(["taskkill", "/F", "/IM", "terminal64.exe"],
+                           capture_output=True, text=True, timeout=25)
+        except Exception:
+            pass
+        time.sleep(2)
         ok = _direct()
         if not ok:
             try: mt5.shutdown()
