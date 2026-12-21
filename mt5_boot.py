@@ -104,11 +104,11 @@ def boot_direct(creds):
     server = str(creds.get("server"))
     subprocess.run(["taskkill", "/F", "/IM", "terminal64.exe"], capture_output=True, text=True, timeout=25)
     time.sleep(3)
-    deadline = time.time() + 180
+    deadline = time.time() + 75
     last = None
     while time.time() < deadline:
         try:
-            ok = mt5.initialize(path=TERMINAL, login=login, password=password, server=server, timeout=60000, portable=True)
+            ok = mt5.initialize(path=TERMINAL, login=login, password=password, server=server, timeout=30000, portable=True)
         except Exception as exc:
             ok = False
             last = str(exc)
@@ -168,7 +168,7 @@ def main():
     proc = subprocess.Popen([TERMINAL, "/portable", "/config:" + ini], cwd=DATA, close_fds=True)
     out("terminal pid", proc.pid)
 
-    deadline = time.time() + 210
+    deadline = time.time() + 90
     last = None
     while time.time() < deadline:
         time.sleep(3)
