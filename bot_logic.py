@@ -23,12 +23,12 @@ def analyze_side(closes):
     if rsi>=80: score-=2
     if rsi<=20: score+=2
     return {'side':'buy' if score>=0 else 'sell','score':score,'reason':'trend_momentum','emaFast':round(fast,2),'emaSlow':round(slow,2),'momentumPct':round(mom,3),'rsi':round(rsi,1)}
-def target_for_level_lot(level_lot, base_lot=0.01, target_per_base=0.25):
+def target_for_level_lot(level_lot, base_lot=0.04, target_per_base=0.25):
     return round((float(level_lot)/float(base_lot))*float(target_per_base), 2)
 def decide(positions, price, config, state=None, realized_today=0.0, closes=None):
     cfg=config or {}; st=state or {}
-    base=float(cfg.get('baseLot') or 0.01); max_levels=int(cfg.get('maxLevels') or 6)
-    max_lot=float(cfg.get('maxLot') or 0.32); step=float(cfg.get('gridStepUsd') or 250)
+    base=0.04; max_levels=4
+    max_lot=0.32; step=float(cfg.get('gridStepUsd') or 250)
     daily=float(cfg.get('dailyLossLimitUsd') or 25); daily_target=float(cfg.get('dailyTargetProfitUsd') or 0); side=str(cfg.get('side') or 'auto').lower()
     pos=sorted(positions or [], key=lambda p:p.get('time') or 0)
     profit=sum(float(p.get('profit') or 0) for p in pos)
@@ -45,7 +45,7 @@ def decide(positions, price, config, state=None, realized_today=0.0, closes=None
         chosen=side if side in ('buy','sell') else analysis['side']
         return {'action':'open','side':chosen,'volume':base,'reason':'base_'+chosen,'profit':0,'level':0,'target':target_for_level_lot(base,base,float(cfg.get('targetPerBaseLot') or 0.25)),'analysis':analysis}
     last_lot=float(pos[-1].get('volume') or base)
-    target=target_for_level_lot(last_lot,base,float(cfg.get('targetPerBaseLot') or 0.25))
+    target=target_for_level_lot(max(last_lot,base),base,float(cfg.get('targetPerBaseLot') or 0.25))
     if profit>=target:
         return {'action':'close_basket','reason':'target','profit':profit,'level':len(pos),'target':target}
     total_vol=sum(float(p.get('volume') or 0) for p in pos)
@@ -54,7 +54,7 @@ def decide(positions, price, config, state=None, realized_today=0.0, closes=None
     last_price=float(pos[-1].get('priceOpen') or avg)
     adverse=(last_price-price) if is_buy else (price-last_price)
     if len(pos)<max_levels and adverse>=step:
-        nxt=round(last_lot*2,2)
+        nxt=round(max(base,last_lot*2),2)
         if nxt<=max_lot:
             return {'action':'open','side':'buy' if is_buy else 'sell','volume':nxt,'reason':'recovery','profit':profit,'level':len(pos),'target':target,'adverseUsd':adverse}
         return {'action':'none','reason':'max_lot','profit':profit,'level':len(pos),'target':target}
