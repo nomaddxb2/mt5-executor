@@ -29,19 +29,25 @@ def target_for_level_lot(level_lot, base_lot=0.04, target_per_base=0.25):
 def basket_target(positions, base_lot=0.04, target_per_base=0.25):
     # Sum of every open lot's target: 0.04+0.08=$0.75, +0.16=$1.75, +0.32=$3.75
     return round(sum(target_for_level_lot(float(p.get('volume') or 0),base_lot,target_per_base) for p in (positions or [])),2)
-def grid_step(closes, cfg_step=None):
-    # Volatility-adaptive recovery spacing, clamped $50-$125 (was flat $250:
-    # first recovery only after ~$10 floating loss vs a $0.25 target).
+def grid_step(closes, cfg_step=None, price=None):
+    # Volatility-adaptive recovery spacing. Price-relative clamp so the same
+    # logic works on BTCUSD(*) (~$50-$125 at 90k) and XAUUSD(*) (~$1.4-$3.6
+    # at 2600): 0.055%-0.14% of price, 0.75x ATR14 of closes.
     c=[float(x) for x in (closes or []) if x]
+    px=float(price or (c[-1] if c else 0) or 0)
+    lo,hi=(px*0.00055,px*0.0014) if px else (50.0,125.0)
     if len(c)>=15:
         diffs=[abs(c[i]-c[i-1]) for i in range(len(c)-14,len(c))]
         atr=sum(diffs)/len(diffs)
-        return round(max(50.0,min(125.0,0.75*atr)),2)
-    return 100.0
+        return round(max(lo,min(hi,0.75*atr)),4 if px and px<10000 else 2)
+    return round((lo+hi)/2,4) if px else 100.0
+def _scale(price):
+    # BTC-dollar step sizes -> pair price scale (XAU ~0.029 at 2600).
+    return max(0.01,min(2.0,float(price or 90000)/90000.0))
 def decide(positions, price, config, state=None, realized_today=0.0, closes=None):
     cfg=config or {}; st=state or {}
     base=0.04; max_levels=4
-    max_lot=0.32; step=grid_step(closes,cfg.get('gridStepUsd'))
+    max_lot=0.32; step=grid_step(closes,cfg.get('gridStepUsd'),price)
     daily=float(cfg.get('dailyLossLimitUsd') or 25); daily_target=float(cfg.get('dailyTargetProfitUsd') or 0); side=str(cfg.get('side') or 'auto').lower()
     pos=sorted(positions or [], key=lambda p:p.get('time') or 0)
     profit=sum(float(p.get('profit') or 0) for p in pos)
@@ -129,7 +135,7 @@ def decide_bot2(positions, price, config, state=None, realized_today=0.0, closes
         last=pos[-1]; is_buy=str(last.get('type') or 'buy').lower() in ('buy','0')
         last_price=float(last.get('priceOpen') or price)
         adverse=(last_price-price) if is_buy else (price-last_price)
-        step=max(35.0,min(75.0,grid_step(closes)*0.6))
+        _sc=_scale(price); step=max(35.0*_sc,min(75.0*_sc,grid_step(closes,price=price)*0.6))
         if adverse>=step:
             # Strong flip => hedge opposite (Daric both-side); else add fixed lot.
             flip = side=='auto' and abs(analysis.get('score') or 0)>=4 and analysis['side']!=('buy' if is_buy else 'sell')
@@ -144,6 +150,7 @@ MODELS={
  'axiom':{'magic':770003,'label':'Axiom AI Scalper style'},
  'm27':{'magic':770004,'label':'M27 style'},
  'lightning':{'magic':770005,'label':'Lightning Scalper style'},
+ 'rr13':{'magic':770006,'label':'1:3 RR Martingale'},
 }
 def _decide_style(positions,price,config,realized_today,closes,model,lot,max_trades,base_tp,extra_tp,step_lo,step_hi,flip_score,min_score=0):
     cfg=config or {}; pos=sorted(positions or [],key=lambda p:p.get('time') or 0)
@@ -171,7 +178,7 @@ def _decide_style(positions,price,config,realized_today,closes,model,lot,max_tra
         last=pos[-1]; is_buy=str(last.get('type') or 'buy').lower() in ('buy','0')
         last_price=float(last.get('priceOpen') or price)
         adverse=(last_price-price) if is_buy else (price-last_price)
-        step=max(step_lo,min(step_hi,grid_step(closes)*(step_hi/125.0)))
+        _sc=_scale(price); step=max(step_lo*_sc,min(step_hi*_sc,grid_step(closes,price=price)*(step_hi/125.0)))
         if adverse>=step:
             flip=side=='auto' and abs(analysis.get('score') or 0)>=flip_score and analysis['side']!=('buy' if is_buy else 'sell')
             nxt=analysis['side'] if flip else ('buy' if is_buy else 'sell')
@@ -188,10 +195,67 @@ def decide_m27(positions,price,config,state=None,realized_today=0.0,closes=None)
 def decide_lightning(positions,price,config,state=None,realized_today=0.0,closes=None):
     """Lightning Scalper style: H1 fixed 0.01, single trade, strong signal only."""
     return _decide_style(positions,price,config,realized_today,closes,'lightning',0.01,1,0.25,0.0,9999,9999,99,min_score=2)
+
+def decide_rr13(positions,price,config,state=None,realized_today=0.0,closes=None):
+    """1:3 RR martingale: single trade, SL=1.0xATR14 (clamped 0.08%-0.35%
+    of price, works BTCUSD(*)/XAUUSD(*)), TP=3x SL distance. Base 0.01,
+    lot doubles after a losing close (cap 0.16, 5 steps), resets to 0.01
+    after a winning close. Next lot/streak persisted in bot state; last
+    closed deal (ticket+profit) supplied by worker via config."""
+    cfg=config or {}; st=state or {}
+    pos=sorted(positions or [],key=lambda p:p.get('time') or 0)
+    profit=sum(float(p.get('profit') or 0) for p in pos)
+    base=0.01; cap=0.16
+    next_lot=float(st.get('rrNextLot') or base); streak=int(st.get('rrStreak') or 0)
+    last_ticket=st.get('rrLastTicket')
+    # Process a newly closed trade exactly once.
+    ct=cfg.get('_lastClosedTicket'); cp=cfg.get('_lastClosedProfit')
+    if not pos and ct is not None and str(ct)!=str(last_ticket) and cp is not None:
+        last_ticket=ct
+        if float(cp)>0: next_lot=base; streak=0
+        elif float(cp)<0: streak+=1; next_lot=min(cap,round(max(base,next_lot*2),2))
+    rr={'rrNextLot':round(next_lot,2),'rrStreak':streak,'rrLastTicket':last_ticket}
+    if cfg.get('command')=='close_basket':
+        return {'action':'close_basket' if pos else 'none','reason':'stop','commandAck':'close_basket','disableBot':True,'profit':profit,'level':len(pos),'botModel':'rr13',**rr}
+    if not cfg.get('enabled'):
+        return {'action':'none','reason':'disabled','profit':profit,'level':len(pos),'botModel':'rr13',**rr}
+    _b=cfg.get('sessionBaselineRealized'); rs=(realized_today-float(_b)) if _b is not None else realized_today
+    tgt=float(cfg.get('dailyTargetProfitUsd') or 0); sl=float(cfg.get('dailyLossLimitUsd') or 25)
+    if tgt>0 and rs+profit>=tgt:
+        return {'action':'close_basket' if pos else 'none','reason':'daily_target_reached','disableBot':True,'profit':profit,'level':len(pos),'realizedSession':round(rs,2),'botModel':'rr13',**rr}
+    if rs+profit<=-abs(sl):
+        return {'action':'close_basket' if pos else 'none','reason':'daily_loss_stop','disableBot':True,'profit':profit,'level':len(pos),'botModel':'rr13',**rr}
+    analysis=analyze_side(closes); side=str(cfg.get('side') or 'auto').lower()
+    chosen=side if side in ('buy','sell') else analysis['side']
+    if pos:
+        # Virtual backup if broker rejected SL/TP at open: close at -1R/+3R.
+        risk=float(st.get('rrRiskUsd') or 0)
+        if risk>0 and profit<=-risk:
+            return {'action':'close_basket','reason':'rr_sl','profit':profit,'level':1,'target':round(3*risk,2),'analysis':analysis,'botModel':'rr13',**rr}
+        if risk>0 and profit>=3*risk:
+            return {'action':'close_basket','reason':'rr_tp','profit':profit,'level':1,'target':round(3*risk,2),'analysis':analysis,'botModel':'rr13',**rr}
+        return {'action':'none','reason':'waiting','profit':profit,'level':1,'target':round(3*risk,2) if risk else None,'analysis':analysis,'botModel':'rr13',**rr}
+    c=[float(x) for x in (closes or []) if x]
+    atr=sum(abs(c[i]-c[i-1]) for i in range(len(c)-14,len(c)))/14 if len(c)>=15 else 0
+    px=float(price or (c[-1] if c else 0))
+    dist=max(px*0.0008,min(px*0.0035,atr)) if px else atr
+    if not px or dist<=0:
+        return {'action':'none','reason':'waiting_signal','profit':0,'level':0,'analysis':analysis,'botModel':'rr13',**rr}
+    lot=round(min(cap,max(base,next_lot)),2)
+    contract=float(cfg.get('_contractSize') or 1)
+    risk_usd=round(lot*contract*dist,2)
+    if chosen=='buy': sl_price, tp_price = px-dist, px+3*dist
+    else: sl_price, tp_price = px+dist, px-3*dist
+    return {'action':'open','side':chosen,'volume':lot,'reason':'rr13_'+chosen,'profit':0,'level':0,
+            'target':round(3*risk_usd,2),'analysis':analysis,'botModel':'rr13',
+            'slPrice':round(sl_price,5),'tpPrice':round(tp_price,5),'rrRiskUsd':risk_usd,
+            'rrSlDist':round(dist,4),**rr}
+
 def decide_model(model,positions,price,config,state=None,realized_today=0.0,closes=None):
     m=str(model or 'bot1').lower()
     if m=='bot2': return decide_bot2(positions,price,config,state,realized_today,closes=closes)
     if m=='axiom': return decide_axiom(positions,price,config,state,realized_today,closes=closes)
     if m=='m27': return decide_m27(positions,price,config,state,realized_today,closes=closes)
     if m=='lightning': return decide_lightning(positions,price,config,state,realized_today,closes=closes)
+    if m=='rr13': return decide_rr13(positions,price,config,state,realized_today,closes=closes)
     return decide(positions,price,config,state,realized_today,closes=closes)
