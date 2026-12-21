@@ -222,6 +222,34 @@ class TerminalPool:
         self._symbol_rows_cache = None
         self._symbol_rows_at = 0.0
 
+    def _identity_ok(self, credentials):
+        """Strict terminal identity: actual login AND server must match.
+        Cached self.current is never proof (account mixing guard)."""
+        if self.dry_run:
+            return True
+        if mt5 is None:
+            return False
+        try:
+            ai = mt5.account_info(); ti = mt5.terminal_info()
+        except Exception:
+            return False
+        if ai is None or ti is None:
+            return False
+        return (str(getattr(ai, "login", "")) == str(credentials.get("login"))
+                and str(getattr(ai, "server", "")).strip().lower() == str(credentials.get("server") or "").strip().lower()
+                and bool(getattr(ti, "connected", False)))
+
+    def _verify_identity(self, credentials):
+        if not self._identity_ok(credentials):
+            actual = None
+            try:
+                ai = mt5.account_info() if mt5 is not None else None
+                actual = ("***%s/%s" % (str(getattr(ai, "login", ""))[-3:], getattr(ai, "server", None))) if ai else None
+            except Exception:
+                pass
+            self.current = None
+            raise Mt5Error("Account identity mismatch: terminal is %s, expected ***%s/%s; order blocked" % (actual, str(credentials.get("login"))[-3:], credentials.get("server")), "account_mismatch")
+
     # ---------------------------------------------------------------- session
     def connect(self, credentials: Dict[str, Any]) -> Dict[str, Any]:
         if self.dry_run:
@@ -238,8 +266,9 @@ class TerminalPool:
         if mt5 is None:
             raise Mt5Error("MetaTrader5 package is not available on this host", "mt5_missing")
         key = (str(credentials.get("login")), str(credentials.get("server")))
-        if self.current and (str(self.current.get("login")), str(self.current.get("server"))) == key:
+        if self.current and (str(self.current.get("login")), str(self.current.get("server"))) == key and self._identity_ok(credentials):
             return self.status(credentials)
+        self.current = None  # switching/failed connect must not retain old account
         self._symbol_cache.clear()
         self._symbol_rows_cache = None
         self._symbol_rows_at = 0.0
@@ -272,7 +301,7 @@ class TerminalPool:
             print("[mt5-pool] account=%s server=%s trade_allowed=%s connected=%s" % (
                 getattr(ai, "login", None), getattr(ai, "server", None),
                 getattr(ti, "trade_allowed", None), getattr(ti, "connected", None)), flush=True)
-            return ai is not None and str(ai.login) == str(credentials.get("login"))
+            return self._identity_ok(credentials)
         # Attach to terminal mt5_boot logged in via start.ini (direct
         # initialize login IPC-times-out on JustMarkets; ini route works).
         try:
@@ -281,7 +310,7 @@ class TerminalPool:
                 print("[mt5-pool] attach account=%s server=%s trade_allowed=%s" % (
                     getattr(ai, "login", None), getattr(ai, "server", None),
                     getattr(ti, "trade_allowed", None)), flush=True)
-                if ai is not None and str(ai.login) == str(credentials.get("login")):
+                if self._identity_ok(credentials):
                     if ti is not None and bool(getattr(ti, "trade_allowed", False)):
                         self.current = dict(credentials); self.connected_at = time.time()
                         return {"connected": True, "mode": "live", "login": str(credentials.get("login")),
@@ -396,18 +425,16 @@ class TerminalPool:
         if self.current and (str(self.current.get("login")), str(self.current.get("server"))) == key:
             if mt5 is None:
                 return
-            try:
-                alive = mt5.terminal_info() is not None
-            except Exception:
-                alive = False
-            if alive:
+            if self._identity_ok(credentials):
                 return
+            print("[mt5-pool] identity mismatch/lost, reconnecting", flush=True)
             print("[mt5-pool] IPC lost, reconnecting", flush=True)
             self.current = None
             self._symbol_cache.clear()
             self._symbol_rows_cache = None
             self._symbol_rows_at = 0.0
         self.connect(credentials)
+        self._verify_identity(credentials)
 
     def _terminal_info(self) -> Dict[str, Any]:
         if self.dry_run or mt5 is None:
@@ -1165,7 +1192,7 @@ class TerminalPool:
             "type_time": mt5.ORDER_TIME_GTC,
         }
         try:
-            result = self._send(request)
+            result = self._send(request, credentials)
         except Mt5Error as e:
             # Broker minimum stop distance is not always exposed in trade_stops_level.
             # A rejected stop must never block a live entry: fall back to an unstoppered
@@ -1179,7 +1206,7 @@ class TerminalPool:
             request["sl"] = 0.0
             request["tp"] = 0.0
             request["comment"] = str(payload.get("comment") or "mt5-bridge")[:31]
-            result = self._send(request)
+            result = self._send(request, credentials)
             sl = 0.0
             tp = 0.0
         out = self._order_result(result, symbol, side, volume, price)
@@ -1261,7 +1288,7 @@ class TerminalPool:
             "comment": str(payload.get("comment") or "mt5-bridge close")[:26],
             "type_time": mt5.ORDER_TIME_GTC,
         }
-        result = self._send(request)
+        result = self._send(request, credentials)
         return {
             "deal": {
                 "ticket": ticket,
@@ -1313,7 +1340,7 @@ class TerminalPool:
         if symbol:
             request["symbol"] = symbol
         try:
-            result = self._send(request)
+            result = self._send(request, credentials)
         except Mt5Error as e:
             retcode = int((e.details or {}).get("retcode") or 0) if isinstance(getattr(e, "details", None), dict) else 0
             if (retcode in (10016, 10017) or "invalid stops" in str(e).lower()) and (want_sl != cur_sl or want_tp != cur_tp):
@@ -1370,7 +1397,7 @@ class TerminalPool:
             "comment": str(payload.get("comment") or "mt5-bridge")[:31],
             "type_time": mt5.ORDER_TIME_GTC,
         }
-        result = self._send(request)
+        result = self._send(request, credentials)
         return {"order": self._order_result(result, symbol, side, volume, price, kind), "mode": "live"}
 
     def cancel_order(self, credentials: Dict[str, Any], payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -1496,7 +1523,7 @@ class TerminalPool:
                 if mt5.initialize(path=TERMINAL_PATH, timeout=15000, portable=True):
                     ai = mt5.account_info()
                     ti = mt5.terminal_info()
-                    if ai is not None and str(ai.login) == str(credentials.get("login")) and ti is not None and bool(getattr(ti, "trade_allowed", False)):
+                    if self._identity_ok(credentials) and ti is not None and bool(getattr(ti, "trade_allowed", False)):
                         return True
                     mt5.shutdown()
             except Exception:
@@ -1593,7 +1620,9 @@ class TerminalPool:
             time.sleep(0.5)
         return tick
 
-    def _send(self, request: Dict[str, Any]):
+    def _send(self, request: Dict[str, Any], credentials: Dict[str, Any] = None):
+        if credentials is not None:
+            self._verify_identity(credentials)  # strict login+server immediately before any order
         last = None
         fillings = (mt5.ORDER_FILLING_IOC, mt5.ORDER_FILLING_FOK, mt5.ORDER_FILLING_RETURN) if request.get("action") in (mt5.TRADE_ACTION_DEAL, mt5.TRADE_ACTION_PENDING) else (None,)
         for filling in fillings:
