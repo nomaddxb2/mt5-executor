@@ -250,15 +250,22 @@ class TerminalPool:
             """Initialize with explicit login/server (same route mt5_boot
             proves works). Attach-only + mt5.login hangs IPC on some
             brokers (JustMarkets generic terminal)."""
-            try:
-                ok = mt5.initialize(path=TERMINAL_PATH, login=int(credentials.get("login")),
-                                    password=str(credentials.get("password") or ""),
-                                    server=str(credentials.get("server") or ""),
-                                    timeout=timeout_ms, portable=True)
-            except Exception as exc:
-                print("[mt5-pool] direct initialize exception=%s" % exc, flush=True)
-                return False
-            print("[mt5-pool] direct initialize=%s error=%s" % (ok, mt5.last_error()), flush=True)
+            ok = False
+            for attempt in range(4):
+                try:
+                    ok = mt5.initialize(path=TERMINAL_PATH, login=int(credentials.get("login")),
+                                        password=str(credentials.get("password") or ""),
+                                        server=str(credentials.get("server") or ""),
+                                        timeout=60000, portable=True)
+                except Exception as exc:
+                    print("[mt5-pool] direct initialize exception=%s" % exc, flush=True)
+                    ok = False
+                print("[mt5-pool] direct initialize attempt=%s ok=%s error=%s" % (attempt, ok, mt5.last_error()), flush=True)
+                if ok:
+                    break
+                try: mt5.shutdown()
+                except Exception: pass
+                time.sleep(3)
             if not ok:
                 return False
             ai = mt5.account_info(); ti = mt5.terminal_info()
