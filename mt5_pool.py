@@ -818,6 +818,10 @@ class TerminalPool:
                     "bid": round(float(tick.bid), digits),
                     "ask": round(float(tick.ask), digits),
                     "spread": round(float(tick.ask) - float(tick.bid), digits),
+                    "contractSize": float(getattr(info, "trade_contract_size", 1) or 1) if info else 1,
+                    "point": float(getattr(info, "point", 0.01) or 0.01) if info else 0.01,
+                    "stopsLevel": int(getattr(info, "trade_stops_level", 0) or 0) if info else 0,
+                    "freezeLevel": int(getattr(info, "trade_freeze_level", 0) or 0) if info else 0,
                     "time": _iso(tick.time),
                 }
             )
