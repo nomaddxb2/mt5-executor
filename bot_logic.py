@@ -99,3 +99,40 @@ def decide(positions, price, config, state=None, realized_today=0.0, closes=None
             return {'action':'open','side':'buy' if is_buy else 'sell','volume':nxt,'reason':'recovery','profit':profit,'level':len(pos),'target':target,'adverseUsd':adverse,'gridStepUsd':step,**trail_state}
         return {'action':'none','reason':'max_lot','profit':profit,'level':len(pos),'target':target,**trail_state}
     return {'action':'none','reason':'waiting','profit':profit,'level':len(pos),'target':target,'adverseUsd':adverse,'gridStepUsd':step,**trail_state}
+
+def decide_bot2(positions, price, config, state=None, realized_today=0.0, closes=None):
+    """BOT 2 Daric-style scalp (inferred): fixed 0.01, up to 4 trades,
+    both sides allowed, fast small basket profit, no lot doubling.
+    Evidence: Axiom SMC both buy/sell, Number of trades=4, target stop;
+    Lightning BTC fixed 0.01. Exact Daric logic is not public."""
+    cfg=config or {}
+    pos=sorted(positions or [], key=lambda p:p.get('time') or 0)
+    profit=sum(float(p.get('profit') or 0) for p in pos)
+    if cfg.get('command')=='close_basket':
+        return {'action':'close_basket' if pos else 'none','reason':'stop','commandAck':'close_basket','disableBot':True,'profit':profit,'level':len(pos),'botModel':'bot2'}
+    if not cfg.get('enabled'):
+        return {'action':'none','reason':'disabled','profit':profit,'level':len(pos),'botModel':'bot2'}
+    _b=cfg.get('sessionBaselineRealized'); realized_session=(realized_today-float(_b)) if _b is not None else realized_today
+    target_s=float(cfg.get('dailyTargetProfitUsd') or 0); sl=float(cfg.get('dailyLossLimitUsd') or 25)
+    if target_s>0 and realized_session+profit>=target_s:
+        return {'action':'close_basket' if pos else 'none','reason':'daily_target_reached','disableBot':True,'profit':profit,'level':len(pos),'realizedSession':round(realized_session,2),'botModel':'bot2'}
+    if realized_session+profit<=-abs(sl):
+        return {'action':'close_basket' if pos else 'none','reason':'daily_loss_stop','disableBot':True,'profit':profit,'level':len(pos),'botModel':'bot2'}
+    analysis=analyze_side(closes); side=str(cfg.get('side') or 'auto').lower()
+    chosen=side if side in ('buy','sell') else analysis['side']
+    basket_tp=round(0.25+0.10*max(0,len(pos)-1),2) if pos else 0.25
+    if pos and profit>=basket_tp:
+        return {'action':'close_basket','reason':'target','profit':profit,'level':len(pos),'target':basket_tp,'analysis':analysis,'botModel':'bot2'}
+    if not pos:
+        return {'action':'open','side':chosen,'volume':0.01,'reason':'bot2_scalp_'+chosen,'profit':0,'level':0,'target':0.25,'analysis':analysis,'botModel':'bot2'}
+    if len(pos)<4:
+        last=pos[-1]; is_buy=str(last.get('type') or 'buy').lower() in ('buy','0')
+        last_price=float(last.get('priceOpen') or price)
+        adverse=(last_price-price) if is_buy else (price-last_price)
+        step=max(35.0,min(75.0,grid_step(closes)*0.6))
+        if adverse>=step:
+            # Strong flip => hedge opposite (Daric both-side); else add fixed lot.
+            flip = side=='auto' and abs(analysis.get('score') or 0)>=4 and analysis['side']!=('buy' if is_buy else 'sell')
+            nxt_side=analysis['side'] if flip else ('buy' if is_buy else 'sell')
+            return {'action':'open','side':nxt_side,'volume':0.01,'reason':'bot2_hedge' if flip else 'bot2_add','profit':profit,'level':len(pos),'target':basket_tp,'adverseUsd':adverse,'gridStepUsd':round(step,2),'analysis':analysis,'botModel':'bot2'}
+    return {'action':'none','reason':'waiting','profit':profit,'level':len(pos),'target':basket_tp,'analysis':analysis,'botModel':'bot2'}
