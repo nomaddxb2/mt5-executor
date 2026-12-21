@@ -49,9 +49,10 @@ def decide(positions, price, config, state=None, realized_today=0.0, closes=None
         return {'action':'close_basket' if pos else 'none','reason':'stop','commandAck':'close_basket','disableBot':True,'profit':profit,'level':len(pos)}
     if not cfg.get('enabled'):
         return {'action':'none','reason':'disabled','profit':profit,'level':len(pos)}
-    if daily_target>0 and realized_today+profit >= daily_target:
-        return {'action':'close_basket' if pos else 'none','reason':'daily_target_reached','disableBot':True,'profit':profit,'level':len(pos),'realizedToday':realized_today,'dailyTarget':daily_target}
-    if realized_today+profit <= -abs(daily):
+    _base=cfg.get('sessionBaselineRealized'); realized_session=(realized_today-float(_base)) if _base is not None else realized_today
+    if daily_target>0 and realized_session+profit >= daily_target:
+        return {'action':'close_basket' if pos else 'none','reason':'daily_target_reached','disableBot':True,'profit':profit,'level':len(pos),'realizedToday':realized_today,'realizedSession':round(realized_session,2),'dailyTarget':daily_target}
+    if realized_session+profit <= -abs(daily):
         return {'action':'close_basket' if pos else 'none','reason':'daily_loss_stop','disableBot':True,'profit':profit,'level':len(pos)}
     if not pos:
         analysis=analyze_side(closes)
