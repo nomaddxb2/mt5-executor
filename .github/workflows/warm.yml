@@ -26,7 +26,7 @@ jobs:
           MT5_MAX_WORKERS: ${{ vars.MT5_MAX_WORKERS || '4' }}
         run: |
           set -euo pipefail
-          count=$(curl -fsS -X POST "$MT5_API_URL/v1/worker/ai/accounts"             -H "X-Worker-Secret: $MT5_WORKER_SECRET"             -H 'Content-Type: application/json'             -d '{"shard":0,"shards":1}' | jq -r '.count // 0' || echo 0)
+          count=$(curl -fsS -X POST "$MT5_API_URL/v1/worker/bot/accounts"             -H "X-Worker-Secret: $MT5_WORKER_SECRET"             -H 'Content-Type: application/json'             -d '{"shard":0,"shards":1}' | jq -r '.count // 0' || echo 0)
           if ! [[ "$count" =~ ^[0-9]+$ ]]; then count=0; fi
           max=${MT5_MAX_WORKERS:-4}
           if ! [[ "$max" =~ ^[0-9]+$ ]]; then max=4; fi
@@ -68,7 +68,7 @@ jobs:
         run: |
           $headers = @{ 'X-Worker-Secret' = $env:MT5_WORKER_SECRET; 'Content-Type' = 'application/json' }
           $payload = @{ shard = [int]'${{ matrix.shard }}'; shards = [int]'${{ needs.plan.outputs.count }}' } | ConvertTo-Json
-          $resp = Invoke-RestMethod -Uri "$($env:MT5_API_URL.TrimEnd('/'))/v1/worker/ai/accounts" -Method Post -Headers $headers -Body $payload
+          $resp = Invoke-RestMethod -Uri "$($env:MT5_API_URL.TrimEnd('/'))/v1/worker/bot/accounts" -Method Post -Headers $headers -Body $payload
           $server = ''
           if ($resp.accounts -and @($resp.accounts).Count -gt 0) { $server = [string]@($resp.accounts)[0].credentials.server }
           if ($server -match 'fxpro') {
@@ -150,27 +150,10 @@ jobs:
           MT5_SUPABASE_URL: ${{ secrets.MT5_SUPABASE_URL }}
           MT5_SUPABASE_KEY: ${{ secrets.MT5_SUPABASE_KEY }}
           MT5_DRY_RUN: ${{ vars.MT5_DRY_RUN || '0' }}
-          MT5_WATCHLIST: 'XAUUSD,BTCUSD'
+          MT5_WATCHLIST: 'BTCUSDm'
           MT5_POLL_SECONDS: '1'
           MT5_SNAPSHOT_SECONDS: '1'
-          MT5_AI_ENABLED: '1'
-          MT5_AI_INTERVAL: '5'
-          MT5_AI_SHARD: ${{ matrix.shard }}
-          MT5_AI_SHARDS: ${{ needs.plan.outputs.count }}
           MT5_ORDERFLOW: '1'
-          KOMZ_ENABLED: '1'
-          KOMZ_MODEL: ${{ vars.KOMZ_MODEL || 'nvidia/nemotron-3.5-lightning-30b-a3b' }}
-          KOMZ_REASONING: 'low'
-          KOMZ_BRAIN_INTERVAL: '90'
-          KOMZ_RESEARCH_SECONDS: '900'
-          KOMZ_COUNCIL: '1'
-          KOMZ_COUNCIL_MODELS: '6'
-          KOMZ_COUNCIL_ROUNDS: '2'
-          KOMZ_COUNCIL_PROBE: '1'
-          KOMZ_NVIDIA_MIN_INTERVAL: '1.5'
-          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python mt5_worker.py
 
       - name: Chain next warm run
