@@ -124,9 +124,11 @@ def process(pool: TerminalPool, claimed: Dict[str, Any]) -> None:
     try:
         if not creds:
             raise Mt5Error("Missing credentials for job", "credential_error")
-        cur = getattr(pool, "current", None) or {}
-        if op in ("snapshot", "connect", "info", "positions", "prices", "status", "symbols", "history") and cur.get("login") and str(cur.get("login")) != str(creds.get("login")):
-            raise Mt5Error("Terminal busy with bot account; snapshot job skipped to avoid account switch", "terminal_busy")
+        # Read-only queued jobs must never fight the bot loop for the
+        # single terminal (account switching = IPC timeouts, bot starved
+        # behind POOL_LOCK). Bot cycle + snapshot loop serve this data.
+        if op in ("snapshot", "connect", "info", "positions", "prices", "status", "symbols", "history", "orders"):
+            raise Mt5Error("Terminal reserved for bot execution; read job skipped", "terminal_busy")
         with POOL_LOCK:
             result = execute(pool, job, creds)
         if op == "snapshot":
