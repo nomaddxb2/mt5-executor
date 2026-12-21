@@ -41,7 +41,7 @@ jobs:
     needs: plan
     concurrency:
       group: mt5-warm-${{ matrix.shard }}
-      cancel-in-progress: false
+      cancel-in-progress: true
     strategy:
       fail-fast: false
       matrix:
@@ -75,10 +75,16 @@ jobs:
             $key = 'mt5-fxpro-markets-20261112'
             $url = 'https://download.mql5.com/cdn/web/fxpro.markets.ltd/mt5/fxpro5setup.exe'
             $broker = 'fxpro-markets'
-          } else {
+          } elseif ($server -match 'exness') {
             $key = 'mt5-exness-6314'
             $url = 'https://download.mql5.com/cdn/web/exness.technologies.ltd/mt5/exness5setup.exe'
             $broker = 'exness'
+          } else {
+            # JustMarkets + any other broker: generic MetaQuotes terminal,
+            # server resolved by name at login (not Exness-branded build).
+            $key = 'mt5-metaquotes-generic-20261221'
+            $url = 'https://download.mql5.com/cdn/web/metaquotes.ltd/mt5/mt5setup.exe'
+            $broker = 'generic'
           }
           "cache_key=$key" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "setup_url=$url" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
@@ -125,7 +131,8 @@ jobs:
 
       - name: Boot MT5 session
         shell: pwsh
-        timeout-minutes: 6
+        continue-on-error: true
+        timeout-minutes: 4
         env:
           MT5_API_URL: ${{ secrets.MT5_API_URL }}
           MT5_WORKER_SECRET: ${{ secrets.MT5_WORKER_SECRET }}
@@ -150,9 +157,9 @@ jobs:
           MT5_SUPABASE_URL: ${{ secrets.MT5_SUPABASE_URL }}
           MT5_SUPABASE_KEY: ${{ secrets.MT5_SUPABASE_KEY }}
           MT5_DRY_RUN: ${{ vars.MT5_DRY_RUN || '0' }}
-          MT5_WATCHLIST: 'BTCUSDm'
-          MT5_POLL_SECONDS: '1'
-          MT5_SNAPSHOT_SECONDS: '1'
+          MT5_WATCHLIST: 'BTCUSD,XAUUSD'
+          MT5_POLL_SECONDS: '2'
+          MT5_SNAPSHOT_SECONDS: '30'
           MT5_ORDERFLOW: '1'
         run: python mt5_worker.py
 
