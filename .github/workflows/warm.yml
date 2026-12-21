@@ -79,8 +79,12 @@ jobs:
             $key = 'mt5-exness-6314'
             $url = 'https://download.mql5.com/cdn/web/exness.technologies.ltd/mt5/exness5setup.exe'
             $broker = 'exness'
+          } elseif ($server -match 'justmarkets') {
+            $key = 'mt5-justmarkets-20261221'
+            $url = 'https://download.mql5.com/cdn/web/just.global.markets/mt5/justmarkets5setup.exe'
+            $broker = 'justmarkets'
           } else {
-            # JustMarkets + any other broker: generic MetaQuotes terminal,
+            # Any other broker: generic MetaQuotes terminal,
             # server resolved by name at login (not Exness-branded build).
             $key = 'mt5-metaquotes-generic-20261221'
             $url = 'https://download.mql5.com/cdn/web/metaquotes.ltd/mt5/mt5setup.exe'
