@@ -19,6 +19,8 @@ import requests
 from mt5_pool import Mt5Error, TerminalPool, WATCHLIST
 from ai_engine import AIAgent
 from komz_brain import KomzBrain
+from bot_logic import decide as bot_decide
+from datetime import datetime, timezone
 
 API = (os.environ.get("MT5_API_URL") or "").rstrip("/")
 SECRET = os.environ.get("MT5_WORKER_SECRET") or ""
@@ -195,6 +197,84 @@ def process(pool: TerminalPool, claimed: Dict[str, Any]) -> None:
             log("failed to post job error: %s" % post_error)
 
 
+BOT_MAGIC = 770001
+
+def _iso_now():
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+def bot_cycle(pool: TerminalPool) -> None:
+    try:
+        rows = api("/v1/worker/bot/accounts", body={"shard": SHARD, "shards": SHARDS}, timeout=30).get("accounts") or []
+    except Exception as e:
+        log("bot accounts failed: %s" % e); return
+    seen = set()
+    for row in rows:
+        cfg = row.get("config") or {}; account_id = row.get("accountId"); state = row.get("state") or {}
+        creds = row.get("credentials") or {}
+        if not account_id or account_id in seen: continue
+        seen.add(account_id)
+        try:
+            symbol_req = cfg.get("symbol") or "BTCUSDm"
+            with POOL_LOCK:
+                pr = pool.prices(creds, [symbol_req]).get("prices") or []
+                if not pr: raise RuntimeError("no tick for bot symbol %s" % symbol_req)
+                broker_symbol = pr[0].get("brokerSymbol") or symbol_req
+                price = (float(pr[0]["bid"]) + float(pr[0]["ask"])) / 2
+                positions = []
+                for pos in pool.positions(creds):
+                    if int(pos.get("magic") or 0) != BOT_MAGIC: continue
+                    if str(pos.get("symbol") or "").upper() != str(broker_symbol).upper(): continue
+                    positions.append({"ticket": pos["ticket"], "type": pos.get("side"), "volume": pos.get("volume"),
+                                      "priceOpen": pos.get("openPrice"), "profit": float(pos.get("profit") or 0) + float(pos.get("swap") or 0),
+                                      "time": pos.get("ticket")})
+                now = datetime.now(timezone.utc); day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+                realized = 0.0
+                hist = pool.history(creds, {"from": day_start.isoformat(), "to": now.isoformat(), "magic": BOT_MAGIC, "limit": 500})
+                for d in hist.get("deals") or []:
+                    if int(d.get("entry") or 0) != 0:
+                        realized += float(d.get("profit") or 0) + float(d.get("commission") or 0) + float(d.get("swap") or 0)
+                closes = []
+                try:
+                    closes = [float(r["close"]) for r in pool.rates(creds, symbol_req, "M15", 60)]
+                except Exception:
+                    closes = []
+                decision = bot_decide(positions, price, cfg, state, realized, closes=closes)
+                action = decision.get("action")
+                if action == "open" and not DRY_RUN:
+                    pool.open_position(creds, {"symbol": broker_symbol, "side": decision["side"], "volume": decision["volume"],
+                                               "magic": BOT_MAGIC, "comment": "btc-bot"})
+                    log("bot opened %s %s %s" % (decision["side"], decision["volume"], broker_symbol))
+                elif action == "close_basket" and not DRY_RUN:
+                    for pos in positions:
+                        pool.close_position(creds, {"ticket": pos["ticket"], "comment": "btc-bot close"})
+                    log("bot closed basket %s positions reason=%s" % (len(positions), decision.get("reason")))
+            new_state = dict(state)
+            new_state.update({"status": "running" if cfg.get("enabled") else "stopped", "symbol": broker_symbol, "price": price,
+                              "level": decision.get("level", len(positions)), "profit": decision.get("profit", 0),
+                              "target": decision.get("target"), "reason": decision.get("reason"),
+                              "realizedToday": round(realized, 2), "lastAction": action, "side": decision.get("side"),
+                              "analysis": decision.get("analysis"), "dailyTarget": cfg.get("dailyTargetProfitUsd"),
+                              "lastCycleAt": _iso_now(), "error": None})
+            if decision.get("commandAck"): new_state["commandAck"] = decision["commandAck"]
+            if decision.get("disableBot"): new_state["disableBot"] = True; new_state["status"] = "stopped"
+            api("/v1/worker/bot/state", body={"accountId": account_id, "userId": row.get("userId"), "state": new_state}, timeout=30)
+            with ACTIVE_LOCK: ACTIVE[account_id] = creds
+            push_snapshot(pool, account_id, creds)
+        except Exception as e:
+            log("bot cycle failed: %s" % str(e)[:200])
+            try:
+                api("/v1/worker/bot/state", body={"accountId": account_id, "userId": row.get("userId"),
+                    "state": dict(state, status="error", error=str(e)[:300], lastCycleAt=_iso_now())}, timeout=20)
+            except Exception:
+                pass
+
+def bot_loop(pool: TerminalPool) -> None:
+    log("btc bot loop online shard=%s/%s magic=%s" % (SHARD, SHARDS, BOT_MAGIC))
+    while not STOP.is_set():
+        bot_cycle(pool)
+        STOP.wait(20)
+
+
 def heartbeat_loop(pool: TerminalPool) -> None:
     while not STOP.is_set():
         try:
@@ -304,6 +384,7 @@ def main() -> int:
     threading.Thread(target=snapshot_loop, args=(pool,), daemon=True).start()
     threading.Thread(target=realtime_loop, daemon=True).start()
     threading.Thread(target=ai_loop, args=(pool,), daemon=True).start()
+    threading.Thread(target=bot_loop, args=(pool,), daemon=True).start()
 
     deadline = time.time() + DURATION
     processed = 0
