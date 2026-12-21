@@ -123,6 +123,13 @@ jobs:
           Get-Item 'C:\mt5\config\servers.dat' -ErrorAction SilentlyContinue | Select-Object Name, Length
           Get-Content 'C:\mt5\origin.txt' -ErrorAction SilentlyContinue
 
+      - name: Save terminal cache
+        if: steps.mt5-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: C:\mt5
+          key: ${{ steps.terminal.outputs.cache_key }}
+
       - name: Verify terminal
         shell: pwsh
         run: |
