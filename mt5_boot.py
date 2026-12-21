@@ -117,7 +117,7 @@ def boot_direct(creds):
             ai = mt5.account_info()
             out("direct terminal", ti)
             out("direct account", ai)
-            if ai is not None and str(ai.login) == str(login):
+            if ai is not None and str(ai.login) == str(login) and str(ai.server).lower() == str(server).lower():
                 out("session ready (direct)")
                 mt5.shutdown()
                 return 0
@@ -189,14 +189,14 @@ def main():
         ti = mt5.terminal_info()
         out("terminal", ti)
         out("account", ai)
-        if ai is not None and str(ai.login) == str(creds.get("login")):
+        if ai is not None and str(ai.login) == str(creds.get("login")) and str(ai.server).lower() == str(creds.get("server")).lower():
             out("session ready")
             mt5.shutdown()
             return 0
         login_ok = mt5.login(int(creds.get("login")), password=str(creds.get("password")), server=str(creds.get("server")))
         out("login result", login_ok, mt5.last_error())
         ai = mt5.account_info()
-        if login_ok and ai is not None and str(ai.login) == str(creds.get("login")):
+        if login_ok and ai is not None and str(ai.login) == str(creds.get("login")) and str(ai.server).lower() == str(creds.get("server")).lower():
             out("session ready after login")
             mt5.shutdown()
             return 0
