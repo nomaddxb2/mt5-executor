@@ -17,8 +17,6 @@ from typing import Any, Dict, Optional
 import requests
 
 from mt5_pool import Mt5Error, TerminalPool, WATCHLIST
-from ai_engine import AIAgent
-from komz_brain import KomzBrain
 from bot_logic import decide as bot_decide
 from datetime import datetime, timezone
 
@@ -31,10 +29,6 @@ DURATION = int(os.environ.get("MT5_DURATION_SECONDS", "20700"))
 POLL = float(os.environ.get("MT5_POLL_SECONDS", "5"))
 SNAPSHOT_INTERVAL = float(os.environ.get("MT5_SNAPSHOT_SECONDS", "1"))
 DRY_RUN = os.environ.get("MT5_DRY_RUN") == "1"
-AI_ENABLED = os.environ.get("MT5_AI_ENABLED", "1") == "1"
-AI_INTERVAL = float(os.environ.get("MT5_AI_INTERVAL", "5"))
-AI_SHARD = int(os.environ.get("MT5_AI_SHARD", "0"))
-AI_SHARDS = max(1, int(os.environ.get("MT5_AI_SHARDS", "1")))
 
 HEADERS = {"X-Worker-Secret": SECRET, "Content-Type": "application/json"}
 WAKE = threading.Event()
@@ -118,42 +112,6 @@ def push_snapshot(pool: TerminalPool, account_id: str, creds: Dict[str, Any]) ->
         api("/v1/worker/snapshot", body={"accountId": account_id, "snapshot": snap})
     except Exception as e:
         log("snapshot failed for %s: %s" % (account_id, e))
-
-
-def ai_account_seen(account_id: str, creds: Dict[str, Any]) -> None:
-    with ACTIVE_LOCK:
-        ACTIVE[account_id] = creds
-    pool = pool_ref[0]
-    if pool is not None:
-        push_snapshot(pool, account_id, creds)
-
-
-pool_ref: list = [None]
-
-
-def ai_loop(pool: TerminalPool) -> None:
-    if not AI_ENABLED:
-        log("ai engine disabled")
-        return
-    if SHARD != AI_SHARD:
-        log("ai engine skipped on shard %s (owner shard %s)" % (SHARD, AI_SHARD))
-        return
-    pool_ref[0] = pool
-    brain = KomzBrain(log)
-    agent = AIAgent(
-        pool,
-        lambda path, body: api(path, body=body, timeout=90),
-        log,
-        lock=POOL_LOCK,
-        interval=AI_INTERVAL,
-        on_account=ai_account_seen,
-        brain=brain,
-        shard=AI_SHARD,
-        shards=AI_SHARDS,
-    )
-    log("komz brain online=%s model=%s" % (brain.available(), brain.model))
-    log("ai engine online interval=%ss magic=20261109 shard=%s/%s" % (AI_INTERVAL, AI_SHARD, AI_SHARDS))
-    agent.run_forever(STOP)
 
 
 def process(pool: TerminalPool, claimed: Dict[str, Any]) -> None:
@@ -252,7 +210,7 @@ def bot_cycle(pool: TerminalPool) -> None:
             new_state.update({"status": "running" if cfg.get("enabled") else "stopped", "symbol": broker_symbol, "price": price,
                               "level": decision.get("level", len(positions)), "profit": decision.get("profit", 0),
                               "target": decision.get("target"), "reason": decision.get("reason"),
-                              "realizedToday": round(realized, 2), "lastAction": action, "side": decision.get("side"),
+                              "realizedToday": round(realized, 2), "lastAction": action, "side": decision.get("side"), "volume": decision.get("volume"),
                               "analysis": decision.get("analysis"), "dailyTarget": cfg.get("dailyTargetProfitUsd"),
                               "lastCycleAt": _iso_now(), "error": None})
             if decision.get("commandAck"): new_state["commandAck"] = decision["commandAck"]
@@ -383,7 +341,6 @@ def main() -> int:
     threading.Thread(target=heartbeat_loop, args=(pool,), daemon=True).start()
     threading.Thread(target=snapshot_loop, args=(pool,), daemon=True).start()
     threading.Thread(target=realtime_loop, daemon=True).start()
-    threading.Thread(target=ai_loop, args=(pool,), daemon=True).start()
     threading.Thread(target=bot_loop, args=(pool,), daemon=True).start()
 
     deadline = time.time() + DURATION
