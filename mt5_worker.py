@@ -225,13 +225,13 @@ def bot_cycle(pool: TerminalPool) -> None:
                             if improves:
                                 try: pool.modify_position(creds, {"ticket": pos["ticket"], "sl": sl})
                                 except Exception as e: log("trail SL modify failed: %s" % str(e)[:160])
-            new_state = dict(state)
+            new_state = dict(state); new_state.pop("disableBot",None); new_state.pop("commandAck",None)
             new_state.update({"status": "running" if cfg.get("enabled") else "stopped", "symbol": broker_symbol, "price": price,
                               "level": decision.get("level", len(positions)), "profit": decision.get("profit", 0),
                               "target": decision.get("target"), "reason": decision.get("reason"),
                               "realizedToday": round(realized, 2), "lastAction": action, "side": decision.get("side"), "volume": decision.get("volume"),
                               "analysis": decision.get("analysis"), "dailyTarget": cfg.get("dailyTargetProfitUsd"), "gridStepUsd": decision.get("gridStepUsd"),
-                              "lastCycleAt": _iso_now(), "error": None, "trailActive": decision.get("trailActive"), "trailBasketKey": decision.get("trailBasketKey"), "trailPeak": decision.get("trailPeak"), "trailFloor": decision.get("trailFloor"), "trailTrigger": decision.get("trailTrigger"), "trailSlPrice": decision.get("trailSlPrice")})
+                              "lastCycleAt": _iso_now(), "error": None, "configRunId": cfg.get("runId"), "realizedSession": decision.get("realizedSession"), "trailActive": decision.get("trailActive"), "trailBasketKey": decision.get("trailBasketKey"), "trailPeak": decision.get("trailPeak"), "trailFloor": decision.get("trailFloor"), "trailTrigger": decision.get("trailTrigger"), "trailSlPrice": decision.get("trailSlPrice")})
             if decision.get("commandAck"): new_state["commandAck"] = decision["commandAck"]
             if decision.get("disableBot"): new_state["disableBot"] = True; new_state["status"] = "stopped"
             api("/v1/worker/bot/state", body={"accountId": account_id, "userId": row.get("userId"), "state": new_state}, timeout=30)
@@ -242,7 +242,7 @@ def bot_cycle(pool: TerminalPool) -> None:
             log("bot cycle failed: %s" % str(e)[:200])
             try:
                 api("/v1/worker/bot/state", body={"accountId": account_id, "userId": row.get("userId"),
-                    "state": dict(state, status="error", error=str(e)[:300], lastCycleAt=_iso_now())}, timeout=20)
+                    "state": dict({k:v for k,v in state.items() if k not in ("disableBot","commandAck")}, status="error", error=str(e)[:300], lastCycleAt=_iso_now())}, timeout=20)
             except Exception:
                 pass
 
