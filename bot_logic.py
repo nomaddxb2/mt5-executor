@@ -136,3 +136,62 @@ def decide_bot2(positions, price, config, state=None, realized_today=0.0, closes
             nxt_side=analysis['side'] if flip else ('buy' if is_buy else 'sell')
             return {'action':'open','side':nxt_side,'volume':0.01,'reason':'bot2_hedge' if flip else 'bot2_add','profit':profit,'level':len(pos),'target':basket_tp,'adverseUsd':adverse,'gridStepUsd':round(step,2),'analysis':analysis,'botModel':'bot2'}
     return {'action':'none','reason':'waiting','profit':profit,'level':len(pos),'target':basket_tp,'analysis':analysis,'botModel':'bot2'}
+
+# --- Additional Daric-research models (style adaptations, exact logic not public) ---
+MODELS={
+ 'bot1':{'magic':770001,'label':'BOT 1 Kagujje recovery'},
+ 'bot2':{'magic':770002,'label':'BOT 2 Daric-style scalp'},
+ 'axiom':{'magic':770003,'label':'Axiom AI Scalper style'},
+ 'm27':{'magic':770004,'label':'M27 style'},
+ 'lightning':{'magic':770005,'label':'Lightning Scalper style'},
+}
+def _decide_style(positions,price,config,realized_today,closes,model,lot,max_trades,base_tp,extra_tp,step_lo,step_hi,flip_score,min_score=0):
+    cfg=config or {}; pos=sorted(positions or [],key=lambda p:p.get('time') or 0)
+    profit=sum(float(p.get('profit') or 0) for p in pos)
+    if cfg.get('command')=='close_basket':
+        return {'action':'close_basket' if pos else 'none','reason':'stop','commandAck':'close_basket','disableBot':True,'profit':profit,'level':len(pos),'botModel':model}
+    if not cfg.get('enabled'):
+        return {'action':'none','reason':'disabled','profit':profit,'level':len(pos),'botModel':model}
+    _b=cfg.get('sessionBaselineRealized'); rs=(realized_today-float(_b)) if _b is not None else realized_today
+    tgt=float(cfg.get('dailyTargetProfitUsd') or 0); sl=float(cfg.get('dailyLossLimitUsd') or 25)
+    if tgt>0 and rs+profit>=tgt:
+        return {'action':'close_basket' if pos else 'none','reason':'daily_target_reached','disableBot':True,'profit':profit,'level':len(pos),'realizedSession':round(rs,2),'botModel':model}
+    if rs+profit<=-abs(sl):
+        return {'action':'close_basket' if pos else 'none','reason':'daily_loss_stop','disableBot':True,'profit':profit,'level':len(pos),'botModel':model}
+    analysis=analyze_side(closes); side=str(cfg.get('side') or 'auto').lower()
+    chosen=side if side in ('buy','sell') else analysis['side']
+    basket_tp=round(base_tp+extra_tp*max(0,len(pos)-1),2) if pos else base_tp
+    if pos and profit>=basket_tp:
+        return {'action':'close_basket','reason':'target','profit':profit,'level':len(pos),'target':basket_tp,'analysis':analysis,'botModel':model}
+    if not pos:
+        if side=='auto' and (abs(analysis.get('score') or 0)<min_score or (model=='lightning' and abs(analysis.get('momentumPct') or 0)<0.15)):
+            return {'action':'none','reason':'waiting_signal','profit':0,'level':0,'target':base_tp,'analysis':analysis,'botModel':model}
+        return {'action':'open','side':chosen,'volume':lot,'reason':model+'_'+chosen,'profit':0,'level':0,'target':base_tp,'analysis':analysis,'botModel':model}
+    if len(pos)<max_trades:
+        last=pos[-1]; is_buy=str(last.get('type') or 'buy').lower() in ('buy','0')
+        last_price=float(last.get('priceOpen') or price)
+        adverse=(last_price-price) if is_buy else (price-last_price)
+        step=max(step_lo,min(step_hi,grid_step(closes)*(step_hi/125.0)))
+        if adverse>=step:
+            flip=side=='auto' and abs(analysis.get('score') or 0)>=flip_score and analysis['side']!=('buy' if is_buy else 'sell')
+            nxt=analysis['side'] if flip else ('buy' if is_buy else 'sell')
+            return {'action':'open','side':nxt,'volume':lot,'reason':model+('_hedge' if flip else '_add'),'profit':profit,'level':len(pos),'target':basket_tp,'adverseUsd':adverse,'gridStepUsd':round(step,2),'analysis':analysis,'botModel':model}
+    return {'action':'none','reason':'waiting','profit':profit,'level':len(pos),'target':basket_tp,'analysis':analysis,'botModel':model}
+
+def decide_axiom(positions,price,config,state=None,realized_today=0.0,closes=None):
+    """Axiom AI Scalper style: SMC both-side fast scalp, fixed 0.01, max 4,
+    tight adds, hedge on flip, small basket TP."""
+    return _decide_style(positions,price,config,realized_today,closes,'axiom',0.01,4,0.20,0.05,25,50,3)
+def decide_m27(positions,price,config,state=None,realized_today=0.0,closes=None):
+    """M27 style: price-level grid, fixed 0.02, max 6 levels, wider spacing."""
+    return _decide_style(positions,price,config,realized_today,closes,'m27',0.02,6,0.30,0.15,60,100,4)
+def decide_lightning(positions,price,config,state=None,realized_today=0.0,closes=None):
+    """Lightning Scalper style: H1 fixed 0.01, single trade, strong signal only."""
+    return _decide_style(positions,price,config,realized_today,closes,'lightning',0.01,1,0.25,0.0,9999,9999,99,min_score=2)
+def decide_model(model,positions,price,config,state=None,realized_today=0.0,closes=None):
+    m=str(model or 'bot1').lower()
+    if m=='bot2': return decide_bot2(positions,price,config,state,realized_today,closes=closes)
+    if m=='axiom': return decide_axiom(positions,price,config,state,realized_today,closes=closes)
+    if m=='m27': return decide_m27(positions,price,config,state,realized_today,closes=closes)
+    if m=='lightning': return decide_lightning(positions,price,config,state,realized_today,closes=closes)
+    return decide(positions,price,config,state,realized_today,closes=closes)
