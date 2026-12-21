@@ -1,0 +1,70 @@
+name: mt5-attach-diag
+
+# Read-only attach test for one broker shard (default JustMarkets).
+# workflow_dispatch only: never runs on push/schedule, never trades,
+# never starts/stops a bot. Separate runner from the warm workers.
+on:
+  workflow_dispatch:
+    inputs:
+      server_match:
+        description: 'Server substring to test (e.g. justmarkets)'
+        required: false
+        default: 'justmarkets'
+
+permissions:
+  contents: read
+
+jobs:
+  attach-diag:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+      - name: Cache JustMarkets MT5 terminal
+        id: mt5-cache
+        uses: actions/cache@v4
+        with:
+          path: C:\mt5
+          key: mt5-justmarkets-20261221
+      - name: Install JustMarkets MT5 (broker-branded, MetaQuotes CDN)
+        if: steps.mt5-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $setup = Join-Path $env:RUNNER_TEMP 'justmarkets5setup.exe'
+          Invoke-WebRequest -Uri 'https://download.mql5.com/cdn/web/just.global.markets/mt5/justmarkets5setup.exe' -OutFile $setup
+          Start-Process -FilePath $setup -ArgumentList '/auto' -Wait
+          $roots = @('C:\Program Files', 'C:\Program Files (x86)', (Join-Path $env:LOCALAPPDATA 'Programs'))
+          $src = $null
+          for ($i = 0; $i -lt 60 -and -not $src; $i++) {
+            $src = Get-ChildItem -Path $roots -Recurse -Depth 3 -Filter 'terminal64.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $src) { Start-Sleep -Seconds 2 }
+          }
+          if (-not $src) { throw 'JustMarkets MT5 installation did not produce terminal64.exe' }
+          $dir = $src.Directory.FullName
+          Write-Host "found terminal at $dir"
+          New-Item -ItemType Directory -Force -Path 'C:\mt5' | Out-Null
+          Copy-Item (Join-Path $dir '*') 'C:\mt5' -Recurse -Force
+          Get-Item 'C:\mt5\terminal64.exe' | Select-Object FullName, Length
+          Get-Item 'C:\mt5\config\servers.dat' -ErrorAction SilentlyContinue | Select-Object Name, Length
+          Get-Content 'C:\mt5\origin.txt' -ErrorAction SilentlyContinue
+      - name: Save terminal cache
+        if: steps.mt5-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: C:\mt5
+          key: mt5-justmarkets-20261221
+      - name: Read-only attach test (no orders)
+        shell: pwsh
+        env:
+          MT5_API_URL: ${{ secrets.MT5_API_URL }}
+          MT5_WORKER_SECRET: ${{ secrets.MT5_WORKER_SECRET }}
+          MT5_DIAG_SERVER_MATCH: ${{ inputs.server_match }}
+          PYTHONIOENCODING: utf-8
+          PYTHONUTF8: '1'
+        run: python mt5_attach_diag.py
