@@ -203,11 +203,11 @@ def bot_cycle(pool: TerminalPool) -> None:
                 action = decision.get("action")
                 if action == "open" and not DRY_RUN:
                     pool.open_position(creds, {"symbol": broker_symbol, "side": decision["side"], "volume": decision["volume"],
-                                               "magic": BOT_MAGIC, "comment": "btc-bot"})
+                                               "magic": BOT_MAGIC, "comment": "✅KAGUJJE🧠"})
                     log("bot opened %s %s %s" % (decision["side"], decision["volume"], broker_symbol))
                 elif action == "close_basket" and not DRY_RUN:
                     for pos in positions:
-                        pool.close_position(creds, {"ticket": pos["ticket"], "comment": "btc-bot close"})
+                        pool.close_position(creds, {"ticket": pos["ticket"], "comment": "✅KAGUJJE🧠"})
                     log("bot closed basket %s positions reason=%s" % (len(positions), decision.get("reason")))
             new_state = dict(state)
             new_state.update({"status": "running" if cfg.get("enabled") else "stopped", "symbol": broker_symbol, "price": price,
