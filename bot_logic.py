@@ -1,4 +1,5 @@
 """Pure BTCUSDm martingale-recovery + trend/momentum side analysis (no MT5)."""
+import math
 def _ema(vals,n):
     if not vals: return 0.0
     k=2/(n+1); e=float(vals[0])
@@ -54,12 +55,38 @@ def decide(positions, price, config, state=None, realized_today=0.0, closes=None
         return {'action':'close_basket' if pos else 'none','reason':'daily_loss_stop','disableBot':True,'profit':profit,'level':len(pos)}
     if not pos:
         analysis=analyze_side(closes)
+        # trail reset fields merged below via return
         chosen=side if side in ('buy','sell') else analysis['side']
-        return {'action':'open','side':chosen,'volume':base,'reason':'base_'+chosen,'profit':0,'level':0,'target':target_for_level_lot(base,base,float(cfg.get('targetPerBaseLot') or 0.25)),'analysis':analysis}
+        return {'action':'open','side':chosen,'volume':base,'reason':'base_'+chosen,'profit':0,'level':0,'target':target_for_level_lot(base,base,float(cfg.get('targetPerBaseLot') or 0.25)),'analysis':analysis,'trailActive':False,'trailBasketKey':None,'trailPeak':0,'trailFloor':0,'trailTrigger':None,'trailSlPrice':None}
     last_lot=float(pos[-1].get('volume') or base)
     target=basket_target(pos,base,float(cfg.get('targetPerBaseLot') or 0.25))
+    # --- Trailing profit lock: never close below required basket target ---
+    # Once profit reaches target, trail instead of closing: floor starts at
+    # target and only rises (peak minus giveback). Close trigger sits a small
+    # buffer above floor so realised close aims >= required target.
+    basket_key='-'.join(str(p.get('ticket') or p.get('time') or '') for p in pos)
+    same_basket = st.get('trailBasketKey')==basket_key and st.get('trailActive')
+    prev_peak=float(st.get('trailPeak') or 0) if same_basket else 0.0
+    prev_floor=float(st.get('trailFloor') or 0) if same_basket else 0.0
+    trail_state={'trailActive':bool(same_basket),'trailBasketKey':basket_key if same_basket else None,'trailPeak':prev_peak,'trailFloor':prev_floor,'trailTrigger':round(prev_floor+0.03,2) if same_basket else None,'trailSlPrice':st.get('trailSlPrice') if same_basket else None}
     if profit>=target:
-        return {'action':'close_basket','reason':'target','profit':profit,'level':len(pos),'target':target}
+        peak=max(prev_peak,profit)
+        giveback=max(0.10,0.30*max(0.0,peak-target))
+        floor=max(target,prev_floor,math.ceil((peak-giveback)*100-1e-9)/100)
+        trigger=round(floor+0.03,2)
+        total_vol_t=sum(float(p.get('volume') or 0) for p in pos)
+        avg_t=sum(float(p.get('priceOpen') or 0)*float(p.get('volume') or 0) for p in pos)/total_vol_t if total_vol_t else price
+        is_buy_t=str(pos[0].get('type') or 'buy').lower() in ('buy','0')
+        contract=float(cfg.get('_contractSize') or 1)
+        # Same SL price on every position => basket profit at SL ~= floor.
+        sl_price=round(avg_t + (floor/(total_vol_t*contract) if is_buy_t else -floor/(total_vol_t*contract)),5) if total_vol_t and contract else None
+        trail={'trailActive':True,'trailBasketKey':basket_key,'trailPeak':round(peak,2),'trailFloor':round(floor,2),'trailTrigger':trigger,'trailSlPrice':sl_price,'target':target,'profit':profit,'level':len(pos)}
+        if not same_basket:
+            # First touch of target: give momentum at least one cycle.
+            return dict(action='none',reason='trailing',**trail)
+        if profit<=trigger:
+            return dict(action='close_basket',reason='trailing_target',**trail)
+        return dict(action='none',reason='trailing',**trail)
     total_vol=sum(float(p.get('volume') or 0) for p in pos)
     avg=sum(float(p.get('priceOpen') or 0)*float(p.get('volume') or 0) for p in pos)/total_vol if total_vol else price
     is_buy=str(pos[0].get('type') or 'buy').lower() in ('buy','0')
@@ -68,6 +95,6 @@ def decide(positions, price, config, state=None, realized_today=0.0, closes=None
     if len(pos)<max_levels and adverse>=step:
         nxt=round(max(base,last_lot*2),2)
         if nxt<=max_lot:
-            return {'action':'open','side':'buy' if is_buy else 'sell','volume':nxt,'reason':'recovery','profit':profit,'level':len(pos),'target':target,'adverseUsd':adverse,'gridStepUsd':step}
-        return {'action':'none','reason':'max_lot','profit':profit,'level':len(pos),'target':target}
-    return {'action':'none','reason':'waiting','profit':profit,'level':len(pos),'target':target,'adverseUsd':adverse,'gridStepUsd':step}
+            return {'action':'open','side':'buy' if is_buy else 'sell','volume':nxt,'reason':'recovery','profit':profit,'level':len(pos),'target':target,'adverseUsd':adverse,'gridStepUsd':step,**trail_state}
+        return {'action':'none','reason':'max_lot','profit':profit,'level':len(pos),'target':target,**trail_state}
+    return {'action':'none','reason':'waiting','profit':profit,'level':len(pos),'target':target,'adverseUsd':adverse,'gridStepUsd':step,**trail_state}
