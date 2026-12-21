@@ -156,11 +156,14 @@ def process(pool: TerminalPool, claimed: Dict[str, Any]) -> None:
 
 
 BOT_MAGIC = 770001
+BOT_CYCLE_COUNT = 0
 
 def _iso_now():
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 def bot_cycle(pool: TerminalPool) -> None:
+    global BOT_CYCLE_COUNT
+    BOT_CYCLE_COUNT += 1
     try:
         rows = api("/v1/worker/bot/accounts", body={"shard": SHARD, "shards": SHARDS}, timeout=30).get("accounts") or []
     except Exception as e:
@@ -211,13 +214,14 @@ def bot_cycle(pool: TerminalPool) -> None:
                               "level": decision.get("level", len(positions)), "profit": decision.get("profit", 0),
                               "target": decision.get("target"), "reason": decision.get("reason"),
                               "realizedToday": round(realized, 2), "lastAction": action, "side": decision.get("side"), "volume": decision.get("volume"),
-                              "analysis": decision.get("analysis"), "dailyTarget": cfg.get("dailyTargetProfitUsd"),
+                              "analysis": decision.get("analysis"), "dailyTarget": cfg.get("dailyTargetProfitUsd"), "gridStepUsd": decision.get("gridStepUsd"),
                               "lastCycleAt": _iso_now(), "error": None})
             if decision.get("commandAck"): new_state["commandAck"] = decision["commandAck"]
             if decision.get("disableBot"): new_state["disableBot"] = True; new_state["status"] = "stopped"
             api("/v1/worker/bot/state", body={"accountId": account_id, "userId": row.get("userId"), "state": new_state}, timeout=30)
             with ACTIVE_LOCK: ACTIVE[account_id] = creds
-            push_snapshot(pool, account_id, creds)
+            if action != "none" or BOT_CYCLE_COUNT % 12 == 0:
+                push_snapshot(pool, account_id, creds)
         except Exception as e:
             log("bot cycle failed: %s" % str(e)[:200])
             try:
@@ -230,7 +234,7 @@ def bot_loop(pool: TerminalPool) -> None:
     log("btc bot loop online shard=%s/%s magic=%s" % (SHARD, SHARDS, BOT_MAGIC))
     while not STOP.is_set():
         bot_cycle(pool)
-        STOP.wait(20)
+        STOP.wait(5)
 
 
 def heartbeat_loop(pool: TerminalPool) -> None:
