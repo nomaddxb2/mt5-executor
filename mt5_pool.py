@@ -1031,7 +1031,7 @@ class TerminalPool:
                 raise
             request["sl"] = 0.0
             request["tp"] = 0.0
-            request["comment"] = str(payload.get("comment") or "mt5-bridge")[:24] + "-ns"
+            request["comment"] = str(payload.get("comment") or "mt5-bridge")[:31]
             result = self._send(request)
             sl = 0.0
             tp = 0.0
