@@ -23,7 +23,7 @@ DEFAULT_DEVIATION = int(os.environ.get("MT5_DEVIATION", "30"))
 WATCHLIST = [
     s.strip().upper()
     for s in os.environ.get(
-        "MT5_WATCHLIST", "XAUUSD,BTCUSD"
+        "MT5_WATCHLIST", "BTCUSDm"
     ).split(",")
     if s.strip()
 ]
@@ -93,7 +93,6 @@ _SYMBOL_SUFFIXES = [
 ]
 _SYMBOL_PREFIXES = ["#", "x", "cfd", "fx", "mt5"]
 _SYMBOL_ALIASES = {
-    "XAUUSD": ["XAUUSD", "GOLD", "GOLDUSD", "GOLDSPOT", "XAU/USD"],
     "XAGUSD": ["XAGUSD", "SILVER", "XAG/USD"],
     "BTCUSD": ["BTCUSD", "BTCUSDT", "XBTUSD", "BITCOIN", "BTC"],
     "ETHUSD": ["ETHUSD", "ETHUSDT", "ETHEREUM"],
