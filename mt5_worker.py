@@ -189,17 +189,26 @@ def bot_cycle(pool: TerminalPool) -> None:
                                       "priceOpen": pos.get("openPrice"), "stopLoss": pos.get("stopLoss"), "profit": float(pos.get("profit") or 0) + float(pos.get("swap") or 0),
                                       "time": pos.get("ticket")})
                 now = datetime.now(timezone.utc); day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-                realized = 0.0
-                hist = pool.history(creds, {"from": day_start.isoformat(), "to": now.isoformat(), "magic": BOT_MAGIC, "limit": 500})
+                # Session target/SL: from Start (enabledAt), no day reset.
+                sess_start = day_start
+                try:
+                    if cfg.get("enabledAt"): sess_start = datetime.fromisoformat(str(cfg["enabledAt"]).replace("Z","+00:00"))
+                except Exception: pass
+                realized = 0.0; realized_today = 0.0
+                hist = pool.history(creds, {"from": min(day_start,sess_start).isoformat(), "to": now.isoformat(), "magic": BOT_MAGIC, "limit": 500})
                 for d in hist.get("deals") or []:
                     if int(d.get("entry") or 0) != 0:
-                        realized += float(d.get("profit") or 0) + float(d.get("commission") or 0) + float(d.get("swap") or 0)
+                        amt = float(d.get("profit") or 0) + float(d.get("commission") or 0) + float(d.get("swap") or 0)
+                        realized_today += amt
+                        try: dt = datetime.fromisoformat(str(d.get("closedAt")).replace("Z","+00:00")) if d.get("closedAt") else now
+                        except Exception: dt = now
+                        if dt >= sess_start: realized += amt
                 closes = []
                 try:
                     closes = [float(r["close"]) for r in pool.rates(creds, symbol_req, "M15", 60)]
                 except Exception:
                     closes = []
-                cfg2=dict(cfg); cfg2["_contractSize"]=pr[0].get("contractSize") or 1; decision = bot_decide(positions, price, cfg2, state, realized, closes=closes)
+                cfg2=dict(cfg); cfg2["sessionBaselineRealized"]=None; cfg2["_contractSize"]=pr[0].get("contractSize") or 1; decision = bot_decide(positions, price, cfg2, state, realized, closes=closes)
                 action = decision.get("action")
                 if action == "open" and not DRY_RUN:
                     pool.open_position(creds, {"symbol": broker_symbol, "side": decision["side"], "volume": decision["volume"],
@@ -229,9 +238,9 @@ def bot_cycle(pool: TerminalPool) -> None:
             new_state.update({"status": "running" if cfg.get("enabled") else "stopped", "symbol": broker_symbol, "price": price,
                               "level": decision.get("level", len(positions)), "profit": decision.get("profit", 0),
                               "target": decision.get("target"), "reason": decision.get("reason"),
-                              "realizedToday": round(realized, 2), "lastAction": action, "side": decision.get("side"), "volume": decision.get("volume"),
+                              "realizedToday": round(realized_today, 2), "realizedSession": round(realized, 2), "lastAction": action, "side": decision.get("side"), "volume": decision.get("volume"),
                               "analysis": decision.get("analysis"), "dailyTarget": cfg.get("dailyTargetProfitUsd"), "gridStepUsd": decision.get("gridStepUsd"),
-                              "lastCycleAt": _iso_now(), "error": None, "configRunId": cfg.get("runId"), "realizedSession": decision.get("realizedSession"), "trailActive": decision.get("trailActive"), "trailBasketKey": decision.get("trailBasketKey"), "trailPeak": decision.get("trailPeak"), "trailFloor": decision.get("trailFloor"), "trailTrigger": decision.get("trailTrigger"), "trailSlPrice": decision.get("trailSlPrice")})
+                              "lastCycleAt": _iso_now(), "error": None, "configRunId": cfg.get("runId"),  "trailActive": decision.get("trailActive"), "trailBasketKey": decision.get("trailBasketKey"), "trailPeak": decision.get("trailPeak"), "trailFloor": decision.get("trailFloor"), "trailTrigger": decision.get("trailTrigger"), "trailSlPrice": decision.get("trailSlPrice")})
             if decision.get("commandAck"): new_state["commandAck"] = decision["commandAck"]
             if decision.get("disableBot"): new_state["disableBot"] = True; new_state["status"] = "stopped"
             api("/v1/worker/bot/state", body={"accountId": account_id, "userId": row.get("userId"), "state": new_state}, timeout=30)
