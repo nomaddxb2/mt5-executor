@@ -41,7 +41,7 @@ jobs:
     needs: plan
     concurrency:
       group: mt5-warm-${{ matrix.shard }}
-      cancel-in-progress: true
+      cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:
