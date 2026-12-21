@@ -243,11 +243,27 @@ class TerminalPool:
         self._symbol_cache.clear()
         self._symbol_rows_cache = None
         self._symbol_rows_at = 0.0
+        started = time.time()
+        # Fast account switch: reuse running terminal via mt5.login instead
+        # of shutdown/restart (restart per switch = IPC timeouts + minutes).
+        try:
+            if mt5.initialize(path=TERMINAL_PATH, timeout=10000, portable=True):
+                if mt5.login(int(credentials.get("login")), password=str(credentials.get("password") or ""), server=str(credentials.get("server") or "")):
+                    ai = mt5.account_info(); ti = mt5.terminal_info()
+                    if ai is not None and str(ai.login) == str(credentials.get("login")) and ti is not None and bool(getattr(ti, "trade_allowed", False)):
+                        self.current = dict(credentials); self.connected_at = time.time()
+                        print("[mt5-pool] fast switch ok server=%s" % credentials.get("server"), flush=True)
+                        return {"connected": True, "mode": "live", "login": str(credentials.get("login")),
+                                "server": credentials.get("server"),
+                                "latencyMs": int((time.time() - started) * 1000),
+                                "terminal": self._terminal_info()}
+                print("[mt5-pool] fast switch failed error=%s" % (mt5.last_error(),), flush=True)
+        except Exception as exc:
+            print("[mt5-pool] fast switch exception=%s" % exc, flush=True)
         try:
             mt5.shutdown()
         except Exception:
             pass
-        started = time.time()
         timeout_ms = int(os.environ.get("MT5_CONNECT_TIMEOUT_MS", "30000"))
         last_code, last_message = -1, "unknown"
         ok = False
@@ -276,7 +292,7 @@ class TerminalPool:
             print("[mt5-pool] attach failed, restarting terminal", flush=True)
             ok = self._restart_with_experts(credentials)
             print("[mt5-pool] restart result=%s" % ok, flush=True)
-        for attempt in range(3):
+        for attempt in range(2):
             if ok:
                 break
             ok = mt5.initialize(
@@ -299,8 +315,8 @@ class TerminalPool:
                 mt5.shutdown()
             except Exception:
                 pass
-            if attempt < 2:
-                time.sleep(10)
+            if attempt < 1:
+                time.sleep(3)
         if not ok:
             raise Mt5Error(
                 "MT5 initialize failed: %s" % last_message,
@@ -1461,7 +1477,7 @@ class TerminalPool:
             )
         except Exception:
             return False
-        deadline = time.time() + 100
+        deadline = time.time() + 60
         while time.time() < deadline:
             time.sleep(3)
             try:
