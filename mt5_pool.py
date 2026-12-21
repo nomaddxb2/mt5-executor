@@ -23,7 +23,7 @@ DEFAULT_DEVIATION = int(os.environ.get("MT5_DEVIATION", "30"))
 WATCHLIST = [
     s.strip().upper()
     for s in os.environ.get(
-        "MT5_WATCHLIST", "BTCUSDm"
+        "MT5_WATCHLIST", "BTCUSD,XAUUSD"
     ).split(",")
     if s.strip()
 ]
@@ -94,7 +94,8 @@ _SYMBOL_SUFFIXES = [
 _SYMBOL_PREFIXES = ["#", "x", "cfd", "fx", "mt5"]
 _SYMBOL_ALIASES = {
     "XAGUSD": ["XAGUSD", "SILVER", "XAG/USD"],
-    "BTCUSD": ["BTCUSD", "BTCUSDT", "XBTUSD", "BITCOIN", "BTC"],
+    "BTCUSD": ["BTCUSD", "BTCUSDT", "XBTUSD", "XBTUSDT", "BITCOINUSD", "BITCOIN", "BTCUSDOLLAR"],
+    "XAUUSD": ["XAUUSD", "GOLDUSD", "XAUUSDT", "GOLD", "XAU", "GOLDSPOT"],
     "ETHUSD": ["ETHUSD", "ETHUSDT", "ETHEREUM"],
     "US30": ["US30", "DJ30", "DOW30", "DOWJONES", "USA30", "WS30"],
     "NAS100": ["NAS100", "USTEC", "US100", "TECH100", "NDX100"],
@@ -130,6 +131,87 @@ def _symbol_score(requested: str, broker: str, aliases: List[str]) -> int:
             return 60
     return 0
 
+
+
+def _row_dict(row):
+    if isinstance(row, dict): return row
+    if hasattr(row, "_asdict"): return row._asdict()
+    return {k: getattr(row, k, None) for k in ("name","description","path","currency_base","currency_profit","currency_margin","trade_mode","visible","select","trade_contract_size","volume_min","volume_max","volume_step","trade_tick_size","trade_tick_value","digits","point")}
+
+def _is_cent_name(name):
+    n=str(name or "").lower()
+    return n.endswith((".c","cent","_cent","-cent",".cent")) or "cent" in n
+
+def _is_cent_currency(cur):
+    return str(cur or "").strip().upper() in ("USC","USCENT","CENT","CENTS","USDc".upper())
+
+def currency_scale(account_currency, symbol_name="", profit_currency=""):
+    return 100.0 if (_is_cent_currency(account_currency) or _is_cent_currency(profit_currency)) else 1.0
+
+def resolve_from_rows(requested, rows, account_currency=""):
+    """Pick tradable broker symbol for BTCUSD/XAUUSD etc from terminal rows.
+    Handles JustMarkets .m/.s/.ecn/.c, Exness m, prefixes, GOLD/BTC aliases,
+    excludes .view/disabled, prefers cent variant only on cent accounts."""
+    req_raw=str(requested or "").strip()
+    req=_norm_symbol(req_raw)
+    aliases=_SYMBOL_ALIASES.get(req,[req_raw])
+    # If requested already a broker name e.g. BTCUSDm, its base pair aliases too
+    for base,als in _SYMBOL_ALIASES.items():
+        if req.startswith(base) and req!=base:
+            aliases=list(dict.fromkeys([req_raw]+als)); break
+    cent_account=_is_cent_currency(account_currency)
+    best=None; best_key=None; candidates=[]
+    for row in rows or []:
+        d=_row_dict(row); name=str(d.get("name") or "")
+        if not name: continue
+        low=name.lower()
+        if low.endswith(".view") or ".view" in low: continue
+        tm=d.get("trade_mode")
+        try: tm=int(tm) if tm is not None else 4
+        except Exception: tm=4
+        if tm==0: continue  # SYMBOL_TRADE_MODE_DISABLED
+        score=_symbol_score(req_raw,name,aliases)
+        # description / currency confirmation boosts, prevents BTCETH etc
+        desc=str(d.get("description") or "").upper(); base=str(d.get("currency_base") or "").upper(); profit=str(d.get("currency_profit") or "").upper()
+        if req.startswith("BTC"):
+            if base in ("BTC","XBT"): score+=25
+            elif base and base not in ("BTC","XBT"): score-=60
+            if "BITCOIN" in desc: score+=15
+            if profit in ("USD","USDT","USC"): score+=10
+        elif req.startswith("XAU") or req.startswith("GOLD"):
+            if base in ("XAU","GOLD"): score+=25
+            elif base and base not in ("XAU","GOLD"): score-=60
+            if "GOLD" in desc: score+=15
+            if profit in ("USD","USDT","USC"): score+=10
+        if score<50: continue
+        candidates.append(name)
+        cent=_is_cent_name(name) or _is_cent_currency(profit)
+        if cent_account and cent: score+=30
+        if cent_account and not cent: score-=25
+        if not cent_account and cent: score-=30
+        if tm==4: score+=20
+        elif tm in (1,2): score+=2
+        else: score-=20
+        if d.get("visible") or d.get("select"): score+=3
+        # exact requested wins; then shorter suffix
+        key=(score, 1 if name.upper()==req_raw.upper() else 0, -len(name))
+        if best_key is None or key>best_key:
+            best_key=key; best=(name,d,score)
+    if best and best_key[0]>=50:
+        return {"name":best[0],"info":best[1],"score":best[2],"candidates":sorted(set(candidates))[:20]}
+    return {"name":None,"info":None,"score":0,"candidates":sorted(set(candidates))[:20]}
+
+def normalize_volume(volume, info):
+    d=_row_dict(info) if info else {}
+    try: v=float(volume or 0)
+    except Exception: v=0.0
+    vmin=float(d.get("volume_min") or 0.01); vmax=float(d.get("volume_max") or 100.0); step=float(d.get("volume_step") or 0.01)
+    if step<=0: step=0.01
+    v=max(vmin, v)
+    v=math.ceil((v-1e-9)/step)*step
+    v=min(vmax, v)
+    # avoid float dust, keep up to 8dp for cent/micro steps
+    return round(v,8)
 
 class TerminalPool:
     def __init__(self, dry_run: bool = False):
@@ -790,6 +872,10 @@ class TerminalPool:
                     "minVolume": d.get("volume_min"),
                     "maxVolume": d.get("volume_max"),
                     "volumeStep": d.get("volume_step"),
+                    "tickSize": d.get("trade_tick_size"), "tickValue": d.get("trade_tick_value"),
+                    "currencyBase": d.get("currency_base"), "currencyProfit": d.get("currency_profit"),
+                    "currencyMargin": d.get("currency_margin"), "tradeMode": d.get("trade_mode"),
+                    "visible": d.get("visible"), "path": d.get("path"),
                 }
             )
             if len(out) >= limit:
@@ -804,10 +890,16 @@ class TerminalPool:
         if not wanted:
             wanted = WATCHLIST
         out = []
+        errors = []
         for name in wanted:
-            broker = self._resolve(name)
+            try:
+                broker = self._resolve(name)
+            except Mt5Error as e:
+                errors.append({"symbol": name, "error": str(e), "code": getattr(e,"code",None), "candidates": (e.details or {}).get("candidates") if isinstance(e.details,dict) else []})
+                continue
             tick = self._tick(broker)
-            if tick is None:
+            if tick is None or not tick.bid or not tick.ask:
+                errors.append({"symbol": name, "brokerSymbol": broker, "error": "No tick for resolved symbol %s (requested %s) on this account" % (broker,name), "code": "symbol_unavailable"})
                 continue
             info = mt5.symbol_info(broker)
             digits = info.digits if info else 5
@@ -823,9 +915,24 @@ class TerminalPool:
                     "stopsLevel": int(getattr(info, "trade_stops_level", 0) or 0) if info else 0,
                     "freezeLevel": int(getattr(info, "trade_freeze_level", 0) or 0) if info else 0,
                     "time": _iso(tick.time),
+                    "resolvedSymbol": broker,
+                    "description": getattr(info,"description",None) if info else None,
+                    "digits": digits,
+                    "tickSize": float(getattr(info,"trade_tick_size",0) or getattr(info,"point",0.01) or 0.01) if info else 0.01,
+                    "tickValue": float(getattr(info,"trade_tick_value",0) or 0) if info else 0,
+                    "volumeMin": float(getattr(info,"volume_min",0.01) or 0.01) if info else 0.01,
+                    "volumeMax": float(getattr(info,"volume_max",100) or 100) if info else 100,
+                    "volumeStep": float(getattr(info,"volume_step",0.01) or 0.01) if info else 0.01,
+                    "currencyBase": getattr(info,"currency_base",None) if info else None,
+                    "currencyProfit": getattr(info,"currency_profit",None) if info else None,
+                    "currencyMargin": getattr(info,"currency_margin",None) if info else None,
+                    "accountCurrency": self._account_currency(),
+                    "isCent": _is_cent_currency(self._account_currency()) or _is_cent_name(broker),
+                    "currencyScale": currency_scale(self._account_currency(), broker, getattr(info,"currency_profit",None) if info else None),
+                    "tradeMode": int(getattr(info,"trade_mode",4) or 0) if info else None,
                 }
             )
-        return {"prices": out, "count": len(out), "mode": "live"}
+        return {"prices": out, "count": len(out), "errors": errors, "mode": "live"}
 
     def rates(self, credentials: Dict[str, Any], symbol: str, timeframe: str = "M15", count: int = 300) -> List[Dict[str, Any]]:
         self._ensure(credentials)
@@ -957,6 +1064,13 @@ class TerminalPool:
             "volumeStep": float(d.get("volume_step") or 0.01),
             "stopsLevel": int(d.get("trade_stops_level") or 0),
             "freezeLevel": int(d.get("trade_freeze_level") or 0),
+            "requestedSymbol": symbol, "resolvedSymbol": broker,
+            "description": d.get("description"), "currencyBase": d.get("currency_base"),
+            "currencyProfit": d.get("currency_profit"), "currencyMargin": d.get("currency_margin"),
+            "accountCurrency": self._account_currency(),
+            "isCent": _is_cent_currency(self._account_currency()) or _is_cent_name(broker),
+            "currencyScale": currency_scale(self._account_currency(), broker, d.get("currency_profit")),
+            "tradeMode": d.get("trade_mode"),
         }
 
     def deal_result(self, credentials: Dict[str, Any], ticket: Any) -> Dict[str, Any]:
@@ -1001,6 +1115,7 @@ class TerminalPool:
         if not symbol or side not in ("buy", "sell") or volume <= 0:
             raise Mt5Error("symbol, side and volume are required", "invalid_order")
         symbol = self._resolve(symbol)
+        volume = normalize_volume(volume, mt5.symbol_info(symbol))
         tick = self._tick(symbol)
         if tick is None or not tick.ask:
             raise Mt5Error("No tick for %s" % symbol, "symbol_unavailable")
@@ -1369,44 +1484,78 @@ class TerminalPool:
             pass
         return False
 
+    def _account_currency(self) -> str:
+        try:
+            ai = mt5.account_info() if mt5 is not None else None
+            return str(getattr(ai, "currency", "") or "") if ai else ""
+        except Exception:
+            return ""
+
     def _resolve(self, symbol: str) -> str:
-        name = str(symbol or "").strip().upper()
-        if not name or mt5 is None:
+        name = str(symbol or "").strip()
+        if not name:
+            raise Mt5Error("Symbol is required", "symbol_not_found")
+        if mt5 is None:
             return name
-        cached = self._symbol_cache.get(name)
-        if cached and time.time() - cached[1] < 60:
+        cache_key = name.upper()
+        cached = self._symbol_cache.get(cache_key)
+        if cached and time.time() - cached[1] < 300:
             return cached[0]
-        aliases = _SYMBOL_ALIASES.get(_norm_symbol(name), [name])
-        variants = [name] + [name + s for s in _SYMBOL_SUFFIXES] + [p + name for p in _SYMBOL_PREFIXES]
-        for variant in variants:
-            try:
-                info = mt5.symbol_info(variant)
-            except Exception:
-                info = None
-            if info is not None:
-                self._symbol_cache[name] = (info.name, time.time())
-                return info.name
         rows = self._symbol_rows()
-        best = None
-        best_score = 0
-        for row in rows:
-            broker = str(getattr(row, "name", "") or "")
-            score = _symbol_score(name, broker, aliases)
-            if score > best_score or (score == best_score and best and len(broker) < len(best)):
-                best = broker
-                best_score = score
-        resolved = best if best_score >= 50 else name
-        self._symbol_cache[name] = (resolved, time.time())
-        return resolved
+        result = resolve_from_rows(name, rows, self._account_currency())
+        if result["name"]:
+            resolved = result["name"]
+            try: mt5.symbol_select(resolved, True)
+            except Exception: pass
+            self._symbol_cache[cache_key] = (resolved, time.time())
+            return resolved
+        # Probe alias+suffix variants directly (symbols_get may omit hidden groups)
+        aliases = _SYMBOL_ALIASES.get(_norm_symbol(name), [name])
+        probed = []
+        for alias in aliases:
+            variants = [alias] + [alias + suf for suf in _SYMBOL_SUFFIXES if suf != ".view"] + [pre + alias for pre in _SYMBOL_PREFIXES]
+            for variant in variants:
+                for cand in {variant, variant.upper(), variant.lower()}:
+                    try: info = mt5.symbol_info(cand)
+                    except Exception: info = None
+                    if info is not None:
+                        probed.append(info)
+            if probed:
+                break
+        if probed:
+            result = resolve_from_rows(name, probed, self._account_currency())
+            if result["name"]:
+                resolved = result["name"]
+                try: mt5.symbol_select(resolved, True)
+                except Exception: pass
+                self._symbol_cache[cache_key] = (resolved, time.time())
+                self._symbol_rows_cache = None
+                return resolved
+        candidates = result.get("candidates") or []
+        hint = (" Similar symbols on this account: " + ", ".join(candidates[:10]) + ".") if candidates else " No similar tradable symbol exists on this account/server — check the pair is offered for this account type (demo/real/cent) in MT5 Market Watch > Show All."
+        raise Mt5Error("Symbol not found: %s.%s" % (name, hint), "symbol_not_found", {"requested": name, "candidates": candidates, "accountCurrency": self._account_currency()})
 
     def _symbol_rows(self):
         now = time.time()
-        if self._symbol_rows_cache is not None and now - self._symbol_rows_at < 60:
+        if self._symbol_rows_cache is not None and now - self._symbol_rows_at < 300:
             return self._symbol_rows_cache
-        try:
-            rows = mt5.symbols_get() or []
-        except Exception:
-            rows = []
+        rows_by_name = {}
+        # symbols_get() alone can miss hidden groups on some brokers; merge groups.
+        for group in (None, "*", "*BTC*", "*XAU*", "*GOLD*", "*BITCOIN*"):
+            try:
+                rows = mt5.symbols_get(group=group) if group else mt5.symbols_get()
+            except TypeError:
+                try: rows = mt5.symbols_get()
+                except Exception: rows = []
+            except Exception:
+                rows = []
+            for r in rows or []:
+                n = str(getattr(r, "name", "") or (_row_dict(r).get("name") or ""))
+                if n: rows_by_name[n] = r
+            if group is None and len(rows_by_name) > 20:
+                # still query BTC/XAU groups below to catch hidden crypto/metals
+                continue
+        rows = list(rows_by_name.values())
         self._symbol_rows_cache = rows
         self._symbol_rows_at = now
         return rows
