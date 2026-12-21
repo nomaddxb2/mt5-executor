@@ -405,12 +405,11 @@ def main() -> int:
     threading.Thread(target=heartbeat_loop, args=(pool,), daemon=True).start()
     threading.Thread(target=snapshot_loop, args=(pool,), daemon=True).start()
     threading.Thread(target=realtime_loop, daemon=True).start()
-    threading.Thread(target=bot_loop, args=(pool,), daemon=True).start()
 
     deadline = time.time() + DURATION
-    processed = 0
-    try:
-        while time.time() < deadline:
+    def claim_loop():
+        processed = 0
+        while time.time() < deadline and not STOP.is_set():
             try:
                 claimed = claim()
             except Exception as e:
@@ -423,11 +422,20 @@ def main() -> int:
                 continue
             WAKE.wait(POLL)
             WAKE.clear()
+        log("claim loop finished, processed=%s" % processed)
+    threading.Thread(target=claim_loop, daemon=True).start()
+    # Bot loop on MAIN thread: MetaTrader5 initialize() hangs IPC when
+    # called from a worker thread on some broker builds (JustMarkets
+    # generic terminal); mt5_boot (main thread) connects fine.
+    try:
+        while time.time() < deadline:
+            bot_cycle(pool)
+            STOP.wait(5)
     except KeyboardInterrupt:
         pass
     finally:
         STOP.set()
-        log("worker finished, processed=%s" % processed)
+        log("worker finished")
     return 0
 
 
