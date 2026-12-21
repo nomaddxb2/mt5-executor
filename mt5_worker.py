@@ -275,7 +275,6 @@ def heartbeat_loop(pool: TerminalPool) -> None:
                     "shards": SHARDS,
                     "accounts": accounts,
                     "version": "1.1.0",
-                    "ai": AI_ENABLED,
                     "dryRun": DRY_RUN,
                 },
             )
