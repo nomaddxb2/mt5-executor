@@ -273,6 +273,23 @@ class TerminalPool:
                 getattr(ai, "login", None), getattr(ai, "server", None),
                 getattr(ti, "trade_allowed", None), getattr(ti, "connected", None)), flush=True)
             return ai is not None and str(ai.login) == str(credentials.get("login"))
+        # Attach to terminal mt5_boot logged in via start.ini (direct
+        # initialize login IPC-times-out on JustMarkets; ini route works).
+        try:
+            if mt5.initialize(path=TERMINAL_PATH, timeout=20000, portable=True):
+                ai = mt5.account_info(); ti = mt5.terminal_info()
+                print("[mt5-pool] attach account=%s server=%s trade_allowed=%s" % (
+                    getattr(ai, "login", None), getattr(ai, "server", None),
+                    getattr(ti, "trade_allowed", None)), flush=True)
+                if ai is not None and str(ai.login) == str(credentials.get("login")):
+                    self.current = dict(credentials); self.connected_at = time.time()
+                    return {"connected": True, "mode": "live", "login": str(credentials.get("login")),
+                            "server": credentials.get("server"),
+                            "latencyMs": int((time.time() - started) * 1000),
+                            "terminal": self._terminal_info()}
+            print("[mt5-pool] attach failed error=%s" % (mt5.last_error(),), flush=True)
+        except Exception as exc:
+            print("[mt5-pool] attach exception=%s" % exc, flush=True)
         # Mirror mt5_boot exactly: kill any leftover terminal first.
         # Attaching initialize() to a terminal left running by boot hangs
         # IPC on JustMarkets; a fresh terminal + direct login works.
