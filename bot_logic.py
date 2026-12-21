@@ -22,13 +22,25 @@ def analyze_side(closes):
     # overbought/oversold guard
     if rsi>=80: score-=2
     if rsi<=20: score+=2
-    return {'side':'buy' if score>=0 else 'sell','score':score,'reason':'trend_momentum','emaFast':round(fast,2),'emaSlow':round(slow,2),'momentumPct':round(mom,3),'rsi':round(rsi,1)}
+    return {'side':('buy' if score>0 else 'sell' if score<0 else 'buy' if mom>0 or (mom==0 and fast>=slow) else 'sell'),'score':score,'reason':'trend_momentum','emaFast':round(fast,2),'emaSlow':round(slow,2),'momentumPct':round(mom,3),'rsi':round(rsi,1)}
 def target_for_level_lot(level_lot, base_lot=0.04, target_per_base=0.25):
     return round((float(level_lot)/float(base_lot))*float(target_per_base), 2)
+def basket_target(positions, base_lot=0.04, target_per_base=0.25):
+    # Sum of every open lot's target: 0.04+0.08=$0.75, +0.16=$1.75, +0.32=$3.75
+    return round(sum(target_for_level_lot(float(p.get('volume') or 0),base_lot,target_per_base) for p in (positions or [])),2)
+def grid_step(closes, cfg_step=None):
+    # Volatility-adaptive recovery spacing, clamped $50-$125 (was flat $250:
+    # first recovery only after ~$10 floating loss vs a $0.25 target).
+    c=[float(x) for x in (closes or []) if x]
+    if len(c)>=15:
+        diffs=[abs(c[i]-c[i-1]) for i in range(len(c)-14,len(c))]
+        atr=sum(diffs)/len(diffs)
+        return round(max(50.0,min(125.0,0.75*atr)),2)
+    return 100.0
 def decide(positions, price, config, state=None, realized_today=0.0, closes=None):
     cfg=config or {}; st=state or {}
     base=0.04; max_levels=4
-    max_lot=0.32; step=float(cfg.get('gridStepUsd') or 250)
+    max_lot=0.32; step=grid_step(closes,cfg.get('gridStepUsd'))
     daily=float(cfg.get('dailyLossLimitUsd') or 25); daily_target=float(cfg.get('dailyTargetProfitUsd') or 0); side=str(cfg.get('side') or 'auto').lower()
     pos=sorted(positions or [], key=lambda p:p.get('time') or 0)
     profit=sum(float(p.get('profit') or 0) for p in pos)
@@ -45,7 +57,7 @@ def decide(positions, price, config, state=None, realized_today=0.0, closes=None
         chosen=side if side in ('buy','sell') else analysis['side']
         return {'action':'open','side':chosen,'volume':base,'reason':'base_'+chosen,'profit':0,'level':0,'target':target_for_level_lot(base,base,float(cfg.get('targetPerBaseLot') or 0.25)),'analysis':analysis}
     last_lot=float(pos[-1].get('volume') or base)
-    target=target_for_level_lot(max(last_lot,base),base,float(cfg.get('targetPerBaseLot') or 0.25))
+    target=basket_target(pos,base,float(cfg.get('targetPerBaseLot') or 0.25))
     if profit>=target:
         return {'action':'close_basket','reason':'target','profit':profit,'level':len(pos),'target':target}
     total_vol=sum(float(p.get('volume') or 0) for p in pos)
@@ -56,6 +68,6 @@ def decide(positions, price, config, state=None, realized_today=0.0, closes=None
     if len(pos)<max_levels and adverse>=step:
         nxt=round(max(base,last_lot*2),2)
         if nxt<=max_lot:
-            return {'action':'open','side':'buy' if is_buy else 'sell','volume':nxt,'reason':'recovery','profit':profit,'level':len(pos),'target':target,'adverseUsd':adverse}
+            return {'action':'open','side':'buy' if is_buy else 'sell','volume':nxt,'reason':'recovery','profit':profit,'level':len(pos),'target':target,'adverseUsd':adverse,'gridStepUsd':step}
         return {'action':'none','reason':'max_lot','profit':profit,'level':len(pos),'target':target}
-    return {'action':'none','reason':'waiting','profit':profit,'level':len(pos),'target':target,'adverseUsd':adverse}
+    return {'action':'none','reason':'waiting','profit':profit,'level':len(pos),'target':target,'adverseUsd':adverse,'gridStepUsd':step}
