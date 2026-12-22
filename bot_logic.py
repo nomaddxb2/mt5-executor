@@ -253,14 +253,21 @@ def decide_rr13(positions,price,config,state=None,realized_today=0.0,closes=None
             'rrSlDist':round(dist,4),**rr}
 
 def decide_model(model,positions,price,config,state=None,realized_today=0.0,closes=None):
-    m=str(model or 'bot1').lower()
+    # Only a missing/empty model defaults to BOT 1. An explicitly set but
+    # unknown model must never silently fall back to BOT 1 (wrong magic /
+    # wrong strategy): block with no action. Closing an unknown model's
+    # basket is the worker's job (it knows cfg.magic), not BOT 1's.
+    m=str(model).strip().lower() if model is not None and str(model).strip() else 'bot1'
+    if m=='bot1': return decide(positions,price,config,state,realized_today,closes=closes)
     if m=='bot2': return decide_bot2(positions,price,config,state,realized_today,closes=closes)
     if m=='axiom': return decide_axiom(positions,price,config,state,realized_today,closes=closes)
     if m=='m27': return decide_m27(positions,price,config,state,realized_today,closes=closes)
     if m=='lightning': return decide_lightning(positions,price,config,state,realized_today,closes=closes)
     if m=='rr13': return decide_rr13(positions,price,config,state,realized_today,closes=closes)
     if m=='cross106': return decide_cross106(positions,price,config,state,realized_today,closes=closes)
-    return decide(positions,price,config,state,realized_today,closes=closes)
+    pos=list(positions or [])
+    return {'action':'none','reason':'unknown_bot_model','blocked':True,'botModel':m,
+            'profit':round(sum(float(p.get('profit') or 0) for p in pos),2),'level':len(pos)}
 
 # --- 106 v2 Hedged Cross Bracket (merged Exness + JustMarkets editions) ---
 # Faithful port of 106_v2.mq5 / 106_v2_JustMarkets.mq5 (same strategy;
