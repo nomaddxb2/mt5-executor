@@ -8,6 +8,7 @@ DATA = r"C:\mt5"
 API = (os.environ.get("MT5_API_URL") or "").rstrip("/")
 SECRET = os.environ.get("MT5_WORKER_SECRET") or ""
 MATCH = (os.environ.get("MT5_DIAG_SERVER_MATCH") or "justmarkets").lower()
+SUFFIX = (os.environ.get("MT5_DIAG_LOGIN_SUFFIX") or "").strip()
 
 def out(msg):
     print("[attach-diag] " + str(msg), flush=True)
@@ -34,7 +35,7 @@ def find_creds():
                 continue
             for row in rows:
                 c = row.get("credentials") or {}
-                if MATCH in str(c.get("server", "")).lower():
+                if MATCH in str(c.get("server", "")).lower() and (not SUFFIX or str(c.get("login", "")).endswith(SUFFIX)):
                     out(f"found server={c.get('server')} login=***{str(c.get('login'))[-3:]} shard={shard}/{shards} enabled={(row.get('config') or {}).get('enabled')} command={(row.get('config') or {}).get('command')}")
                     return c
     return None
