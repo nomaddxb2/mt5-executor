@@ -16,7 +16,7 @@ def out(msg):
 def api_accounts(shard, shards):
     req = urllib.request.Request(API + "/v1/worker/bot/accounts",
         data=json.dumps({"shard": shard, "shards": shards}).encode(),
-        headers={"Content-Type": "application/json", "X-Worker-Secret": SECRET}, method="POST")
+        headers={"Content-Type": "application/json", "X-Worker-Secret": SECRET, "User-Agent": "mt5-bridge-attach-diag/1.1"}, method="POST")
     with urllib.request.urlopen(req, timeout=60) as r:
         return json.loads(r.read().decode()).get("accounts") or []
 
@@ -26,7 +26,11 @@ def find_creds():
             try:
                 rows = api_accounts(shard, shards)
             except Exception as e:
-                out(f"accounts shard={shard}/{shards} error {type(e).__name__}")
+                detail = ""
+                if hasattr(e, "code"):
+                    try: detail = f" http={e.code} body={e.read().decode(errors='replace')[:200]}"
+                    except Exception: detail = f" http={e.code}"
+                out(f"accounts shard={shard}/{shards} error {type(e).__name__}{detail}")
                 continue
             for row in rows:
                 c = row.get("credentials") or {}
