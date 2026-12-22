@@ -26,18 +26,36 @@ jobs:
           cache: pip
       - name: Install Python dependencies
         run: pip install -r requirements.txt
-      - name: Cache JustMarkets MT5 terminal
+      - name: Resolve terminal broker
+        id: terminal
+        shell: pwsh
+        env:
+          SERVER_MATCH: ${{ inputs.server_match }}
+        run: |
+          $m = "$env:SERVER_MATCH".ToLower()
+          if ($m -match 'exness') {
+            $key='mt5-exness-6314'; $url='https://download.mql5.com/cdn/web/exness.technologies.ltd/mt5/exness5setup.exe'; $broker='exness'
+          } elseif ($m -match 'justmarkets') {
+            $key='mt5-justmarkets-20261221'; $url='https://download.mql5.com/cdn/web/just.global.markets/mt5/justmarkets5setup.exe'; $broker='justmarkets'
+          } else {
+            $key='mt5-metaquotes-generic-20261221'; $url='https://download.mql5.com/cdn/web/metaquotes.ltd/mt5/mt5setup.exe'; $broker='generic'
+          }
+          "cache_key=$key" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "setup_url=$url" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "broker=$broker" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "terminal broker=$broker match=$m"
+      - name: Cache MT5 terminal
         id: mt5-cache
         uses: actions/cache@v4
         with:
           path: C:\mt5
-          key: mt5-justmarkets-20261221
-      - name: Install JustMarkets MT5 (broker-branded, MetaQuotes CDN)
+          key: ${{ steps.terminal.outputs.cache_key }}
+      - name: Install broker MT5 (broker-branded, MetaQuotes CDN)
         if: steps.mt5-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
-          $setup = Join-Path $env:RUNNER_TEMP 'justmarkets5setup.exe'
-          Invoke-WebRequest -Uri 'https://download.mql5.com/cdn/web/just.global.markets/mt5/justmarkets5setup.exe' -OutFile $setup
+          $setup = Join-Path $env:RUNNER_TEMP ([IO.Path]::GetFileName('${{ steps.terminal.outputs.setup_url }}'))
+          Invoke-WebRequest -Uri '${{ steps.terminal.outputs.setup_url }}' -OutFile $setup
           Start-Process -FilePath $setup -ArgumentList '/auto' -Wait
           $roots = @('C:\Program Files', 'C:\Program Files (x86)', (Join-Path $env:LOCALAPPDATA 'Programs'))
           $src = $null
@@ -45,7 +63,7 @@ jobs:
             $src = Get-ChildItem -Path $roots -Recurse -Depth 3 -Filter 'terminal64.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
             if (-not $src) { Start-Sleep -Seconds 2 }
           }
-          if (-not $src) { throw 'JustMarkets MT5 installation did not produce terminal64.exe' }
+          if (-not $src) { throw 'MT5 installation did not produce terminal64.exe' }
           $dir = $src.Directory.FullName
           Write-Host "found terminal at $dir"
           New-Item -ItemType Directory -Force -Path 'C:\mt5' | Out-Null
@@ -58,7 +76,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: C:\mt5
-          key: mt5-justmarkets-20261221
+          key: ${{ steps.terminal.outputs.cache_key }}
       - name: Read-only attach test (no orders)
         shell: pwsh
         env:
