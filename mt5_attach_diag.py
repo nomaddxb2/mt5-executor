@@ -21,7 +21,7 @@ def api_accounts(shard, shards):
         return json.loads(r.read().decode()).get("accounts") or []
 
 def find_creds():
-    for shards in (2, 1, 3, 4):
+    for shards in (4, 2, 1, 3):
         for shard in range(shards):
             try:
                 rows = api_accounts(shard, shards)
@@ -40,7 +40,8 @@ def servers_dat_check(server):
     if not os.path.exists(p):
         out("servers.dat MISSING"); return
     raw = open(p, "rb").read()
-    names = [n for n in ("JustMarkets-Demo3","JustMarkets-Demo2","JustMarkets-Demo","JustMarkets-Live","JustMarkets-Cent")
+    candidates = ("JustMarkets-Demo3","JustMarkets-Demo2","JustMarkets-Demo","JustMarkets-Live","JustMarkets-Cent","Exness-MT5Trial10","Exness-MT5Trial","Exness-MT5Real",server)
+    names = [n for n in dict.fromkeys(candidates)
              if n.encode("utf-16le") in raw or n.encode() in raw]
     out(f"servers.dat bytes={len(raw)} contains={names} target_present={server in names}")
     origin = os.path.join(DATA, "origin.txt")
@@ -51,7 +52,8 @@ def report(creds, how):
     ai, ti = mt5.account_info(), mt5.terminal_info()
     out(f"ATTACH OK via {how}: login=***{str(getattr(ai,'login',''))[-3:]} server={getattr(ai,'server',None)} "
         f"currency={getattr(ai,'currency',None)} company={getattr(ai,'company',None)} "
-        f"terminal={getattr(ti,'name',None)} build={getattr(ti,'build',None)} connected={getattr(ti,'connected',None)} trade_allowed={getattr(ti,'trade_allowed',None)}")
+        f"terminal={getattr(ti,'name',None)} build={getattr(ti,'build',None)} connected={getattr(ti,'connected',None)} trade_allowed={getattr(ti,'trade_allowed',None)} "
+        f"balance={getattr(ai,'balance',None)} equity={getattr(ai,'equity',None)} free_margin={getattr(ai,'margin_free',None)} margin={getattr(ai,'margin',None)} profit={getattr(ai,'profit',None)} leverage={getattr(ai,'leverage',None)}")
     for base in ("BTCUSD", "XAUUSD"):
         rows = mt5.symbols_get(group=f"*{base}*") or []
         names = [s.name for s in rows][:20]
@@ -63,7 +65,8 @@ def report(creds, how):
                 out(f"resolved {base} -> {s.name} contract={s.trade_contract_size} vol_min={s.volume_min} tick_bid={getattr(tick,'bid',None)}")
                 break
     pos = mt5.positions_get()
-    out(f"open_positions={len(pos) if pos else 0} (read-only, none touched)")
+    detail = [(x.symbol, x.type, x.volume, x.magic, round(x.profit,2)) for x in (pos or [])]
+    out(f"open_positions={len(pos) if pos else 0} detail(symbol,type,vol,magic,profit)={detail} (read-only, none touched)")
 
 def kill():
     subprocess.run(["taskkill", "/F", "/IM", "terminal64.exe"], capture_output=True, timeout=25)
