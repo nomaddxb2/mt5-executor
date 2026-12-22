@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -30,7 +31,7 @@ POLL = float(os.environ.get("MT5_POLL_SECONDS", "5"))
 SNAPSHOT_INTERVAL = float(os.environ.get("MT5_SNAPSHOT_SECONDS", "1"))
 DRY_RUN = os.environ.get("MT5_DRY_RUN") == "1"
 
-HEADERS = {"X-Worker-Secret": SECRET, "Content-Type": "application/json", "User-Agent": "mt5-bridge-worker/1.2.1"}
+HEADERS = {"X-Worker-Secret": SECRET, "Content-Type": "application/json", "User-Agent": "mt5-bridge-worker/1.2.2"}
 WAKE = threading.Event()
 STOP = threading.Event()
 ACTIVE: Dict[str, Dict[str, Any]] = {}
@@ -166,7 +167,7 @@ BOT_MAGICS = {k:v["magic"] for k,v in MODELS.items()}
 BOT_TIMEFRAMES = {"bot1":"M15","bot2":"M5","axiom":"M5","m27":"M15","lightning":"H1","rr13":"M15","cross106":"M15"}
 BOT_CYCLE_COUNT = 0
 _BOT_CACHE = {}  # account_id -> (ts, hist, closes)
-WORKER_VERSION = "1.2.1"
+WORKER_VERSION = "1.2.2"
 IDLE_BALANCE_MAX_AGE_SECONDS = 45.0
 
 def _iso_now():
@@ -624,10 +625,19 @@ def main() -> int:
         "starting worker=%s shard=%s/%s duration=%ss dryRun=%s api=%s"
         % (WORKER_ID, SHARD, SHARDS, DURATION, DRY_RUN, API)
     )
-    # Heartbeat FIRST, before terminal pool/bot cycle: registration must
-    # never wait on MT5 attach (a hung terminal hid live workers and
-    # cross106 recognition on the Cloudflare bridge).
-    threading.Thread(target=heartbeat_loop, daemon=True).start()
+    # Heartbeat in a SEPARATE PROCESS, before terminal pool/bot cycle:
+    # MetaTrader5 initialize/IPC on the main thread can hold the GIL for
+    # minutes, starving a heartbeat thread so live workers never
+    # registered on the Cloudflare bridge (standalone diag heartbeat
+    # from the same runner/secret worked). A child process cannot be
+    # starved by terminal calls. No trades: heartbeat only.
+    hb_child = None
+    try:
+        hb_child = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--heartbeat-child"])
+        log("heartbeat child pid=%s" % hb_child.pid)
+    except Exception as e:
+        log("heartbeat child spawn failed (%s); falling back to thread" % e)
+        threading.Thread(target=heartbeat_loop, daemon=True).start()
     pool = TerminalPool(dry_run=DRY_RUN)
     threading.Thread(target=snapshot_loop, args=(pool,), daemon=True).start()
     threading.Thread(target=realtime_loop, daemon=True).start()
@@ -661,11 +671,18 @@ def main() -> int:
         pass
     finally:
         STOP.set()
+        try:
+            if hb_child and hb_child.poll() is None: hb_child.terminate()
+        except Exception:
+            pass
         log("worker finished")
     return 0
 
 
 if __name__ == "__main__":
+    if "--heartbeat-child" in sys.argv:
+        heartbeat_loop()
+        sys.exit(0)
     try:
         sys.exit(main())
     except Exception:
