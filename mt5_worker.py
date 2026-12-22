@@ -31,7 +31,7 @@ POLL = float(os.environ.get("MT5_POLL_SECONDS", "5"))
 SNAPSHOT_INTERVAL = float(os.environ.get("MT5_SNAPSHOT_SECONDS", "1"))
 DRY_RUN = os.environ.get("MT5_DRY_RUN") == "1"
 
-HEADERS = {"X-Worker-Secret": SECRET, "Content-Type": "application/json", "User-Agent": "mt5-bridge-worker/1.3.1"}
+HEADERS = {"X-Worker-Secret": SECRET, "Content-Type": "application/json", "User-Agent": "mt5-bridge-worker/1.3.2"}
 WAKE = threading.Event()
 STOP = threading.Event()
 ACTIVE: Dict[str, Dict[str, Any]] = {}
@@ -165,6 +165,10 @@ BOT_MAGIC = 770001
 BOT2_MAGIC = 770002
 BOT_MAGICS = {k:v["magic"] for k,v in MODELS.items()}
 BOT_TIMEFRAMES = {"bot1":"M15","bot2":"M5","axiom":"M5","m27":"M15","lightning":"H1","rr13":"M15","cross106":"M15"}
+BOT_DISPLAY = {"bot1":"BOT 1","bot2":"BOT 2","axiom":"Axiom","m27":"M27","lightning":"Lightning","rr13":"1:3 RR","cross106":"106 v2"}
+
+def trade_comment(model):
+    return "Gujje FX \U0001f4aa\U0001f3fe..%s" % BOT_DISPLAY.get(str(model or "").lower(), str(model or "BOT"))
 BOT_CYCLE_COUNT = 0
 # Parent->heartbeat-child status file: the heartbeat child process cannot
 # see ACTIVE/BOT_CYCLE_COUNT in the parent, and a bare heartbeat only
@@ -221,7 +225,7 @@ def _request_chain(deadline_ts):
         log("chain request failed (will retry next cycle): %s" % str(e)[:160])
 
 _BOT_CACHE = {}  # account_id -> (ts, hist, closes)
-WORKER_VERSION = "1.3.1"
+WORKER_VERSION = "1.3.2"
 IDLE_BALANCE_MAX_AGE_SECONDS = 45.0
 # An idle refresh that needs a terminal switch (kill + re-login on the
 # single terminal) can take minutes on a bad broker route, so it must
@@ -356,7 +360,7 @@ def bot_cycle(pool: TerminalPool) -> None:
     _write_status(phase="cycling", botCycleCount=BOT_CYCLE_COUNT,
                   botCycleStartedAt=_iso_now())
     try:
-        rows = api("/v1/worker/bot/accounts", body={"shard": SHARD, "shards": SHARDS}, timeout=30).get("accounts") or []
+        rows = api("/v1/worker/bot/accounts", body={"shard": SHARD, "shards": SHARDS, "workerId": WORKER_ID, "workerVersion": WORKER_VERSION}, timeout=30).get("accounts") or []
     except Exception as e:
         log("bot accounts failed: %s" % e)
         _write_status(ready=False, lastAccountsError=str(e)[:200],
@@ -455,7 +459,7 @@ def bot_cycle(pool: TerminalPool) -> None:
                             if cfg.get("command") == "close_basket" and not DRY_RUN:
                                 for p in targets:
                                     pool.close_position(creds, {"ticket": p["ticket"],
-                                        "comment": "♻️KAGUJJE +256707646387💪🏾"})
+                                        "comment": trade_comment(bot_model)})
                                 log("unknown-model close_basket closed %s positions magic=%s"
                                     % (len(targets), cfg_magic))
                     except Exception as e:
@@ -578,7 +582,7 @@ def bot_cycle(pool: TerminalPool) -> None:
                     _pre_tickets = {p["ticket"] for p in positions}
                     for _o in _orders:
                         _res = pool.open_position(creds, {"symbol": broker_symbol, "side": _o["side"], "volume": _o["volume"],
-                                                   "magic": bot_magic, "comment": "♻️KAGUJJE +256707646387💪🏾",
+                                                   "magic": bot_magic, "comment": trade_comment(bot_model),
                                                    "sl": _o.get("slPrice") or 0, "tp": _o.get("tpPrice") or 0})
                         _ord = (_res or {}).get("order") or {}
                         opened_orders.append({"side": _o["side"], "volume": _o["volume"],
@@ -612,7 +616,7 @@ def bot_cycle(pool: TerminalPool) -> None:
                 elif action == "close_basket" and not DRY_RUN:
                     _closing = [pos["ticket"] for pos in positions]
                     for pos in positions:
-                        pool.close_position(creds, {"ticket": pos["ticket"], "comment": "♻️KAGUJJE +256707646387💪🏾"})
+                        pool.close_position(creds, {"ticket": pos["ticket"], "comment": trade_comment(bot_model)})
                     try:
                         _left = [p.get("ticket") for p in pool.positions(creds)
                                  if p.get("ticket") in _closing]
