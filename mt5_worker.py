@@ -163,7 +163,7 @@ def process(pool: TerminalPool, claimed: Dict[str, Any]) -> None:
 BOT_MAGIC = 770001
 BOT2_MAGIC = 770002
 BOT_MAGICS = {k:v["magic"] for k,v in MODELS.items()}
-BOT_TIMEFRAMES = {"bot1":"M15","bot2":"M5","axiom":"M5","m27":"M15","lightning":"H1","rr13":"M15"}
+BOT_TIMEFRAMES = {"bot1":"M15","bot2":"M5","axiom":"M5","m27":"M15","lightning":"H1","rr13":"M15","cross106":"M15"}
 BOT_CYCLE_COUNT = 0
 _BOT_CACHE = {}  # account_id -> (ts, hist, closes)
 
@@ -238,13 +238,35 @@ def bot_cycle(pool: TerminalPool) -> None:
                     last_closed_ticket = d.get("ticket")
                     last_closed_profit = (float(d.get("profit") or 0) + float(d.get("commission") or 0) + float(d.get("swap") or 0)) / _scale
                     break
-                cfg2=dict(cfg); cfg2["sessionBaselineRealized"]=None; cfg2["_contractSize"]=((float(pr[0].get("tickValue") or 0)/float(pr[0].get("tickSize") or 0))/_scale) if pr[0].get("tickValue") and pr[0].get("tickSize") else (float(pr[0].get("contractSize") or 1)/_scale); cfg2["_volumeMin"]=pr[0].get("volumeMin"); cfg2["_volumeStep"]=pr[0].get("volumeStep"); cfg2["_volumeMax"]=pr[0].get("volumeMax"); cfg2["_currencyScale"]=_scale; cfg2["_lastClosedTicket"]=last_closed_ticket; cfg2["_lastClosedProfit"]=last_closed_profit; decision = decide_model(bot_model, positions, price, cfg2, state, realized, closes=closes)
+                cfg2=dict(cfg); cfg2["_bid"]=float(pr[0]["bid"]); cfg2["_ask"]=float(pr[0]["ask"]); cfg2["_point"]=float(pr[0].get("point") or 0.01); cfg2["_digits"]=int(pr[0].get("digits") or 2); cfg2["_stopsLevel"]=int(pr[0].get("stopsLevel") or 0); cfg2["_freezeLevel"]=int(pr[0].get("freezeLevel") or 0); cfg2["_now"]=time.time()
+                _cd=[]
+                for d in reversed(hist.get("deals") or []):
+                    if int(d.get("entry") or 0) not in (1,3): continue
+                    if str(d.get("symbol") or "").upper() != str(broker_symbol).upper(): continue
+                    try: _dt=datetime.fromisoformat(str(d.get("closedAt")).replace("Z","+00:00")) if d.get("closedAt") else None
+                    except Exception: _dt=None
+                    if _dt and _dt < sess_start: continue
+                    _cd.append({"id":d.get("id"),"side":d.get("side"),"profit":(float(d.get("profit") or 0)+float(d.get("commission") or 0)+float(d.get("swap") or 0))/_scale})
+                cfg2["_closedDeals"]=_cd
+                if bot_model=="cross106" and not positions:
+                    try:
+                        _acc=pool.account(creds); cfg2["_freeMargin"]=float(_acc.get("freeMargin") or 0)
+                        cfg2["_marginPerLotBuy"]=pool.margin_calc(creds,broker_symbol,"buy",1.0,float(pr[0]["ask"]))
+                        cfg2["_marginPerLotSell"]=pool.margin_calc(creds,broker_symbol,"sell",1.0,float(pr[0]["bid"]))
+                    except Exception as _me: log("cross margin calc failed: %s" % str(_me)[:120])
+                cfg2["sessionBaselineRealized"]=None; cfg2["_contractSize"]=((float(pr[0].get("tickValue") or 0)/float(pr[0].get("tickSize") or 0))/_scale) if pr[0].get("tickValue") and pr[0].get("tickSize") else (float(pr[0].get("contractSize") or 1)/_scale); cfg2["_volumeMin"]=pr[0].get("volumeMin"); cfg2["_volumeStep"]=pr[0].get("volumeStep"); cfg2["_volumeMax"]=pr[0].get("volumeMax"); cfg2["_currencyScale"]=_scale; cfg2["_lastClosedTicket"]=last_closed_ticket; cfg2["_lastClosedProfit"]=last_closed_profit; decision = decide_model(bot_model, positions, price, cfg2, state, realized, closes=closes)
                 action = decision.get("action")
+                if action != "close_basket" and not DRY_RUN:
+                    for _m in (decision.get("modifyOrders") or []):
+                        try: pool.modify_position(creds, {"ticket": _m["ticket"], "sl": _m["slPrice"]})
+                        except Exception as e: log("bot SL modify failed: %s" % str(e)[:160])
                 if action == "open" and not DRY_RUN:
-                    pool.open_position(creds, {"symbol": broker_symbol, "side": decision["side"], "volume": decision["volume"],
-                                               "magic": bot_magic, "comment": "♻️KAGUJJE +256707646387💪🏾",
-                                               "sl": decision.get("slPrice") or 0, "tp": decision.get("tpPrice") or 0})
-                    log("bot opened %s %s %s" % (decision["side"], decision["volume"], broker_symbol))
+                    _orders=decision.get("openOrders") or [{"side":decision["side"],"volume":decision["volume"],"slPrice":decision.get("slPrice"),"tpPrice":decision.get("tpPrice")}]
+                    for _o in _orders:
+                        pool.open_position(creds, {"symbol": broker_symbol, "side": _o["side"], "volume": _o["volume"],
+                                                   "magic": bot_magic, "comment": "♻️KAGUJJE +256707646387💪🏾",
+                                                   "sl": _o.get("slPrice") or 0, "tp": _o.get("tpPrice") or 0})
+                        log("bot opened %s %s %s" % (_o["side"], _o["volume"], broker_symbol))
                 elif action == "close_basket" and not DRY_RUN:
                     for pos in positions:
                         pool.close_position(creds, {"ticket": pos["ticket"], "comment": "♻️KAGUJJE +256707646387💪🏾"})
@@ -271,7 +293,7 @@ def bot_cycle(pool: TerminalPool) -> None:
                               "target": decision.get("target"), "reason": decision.get("reason"),
                               "realizedToday": round(realized_today, 2), "realizedSession": round(realized, 2), "lastAction": action, "side": decision.get("side"), "volume": decision.get("volume"),
                               "analysis": decision.get("analysis"), "dailyTarget": cfg.get("dailyTargetProfitUsd"), "gridStepUsd": decision.get("gridStepUsd"),
-                              "botModel": bot_model, "magic": bot_magic, "verifiedLogin": "***"+str(creds.get("login"))[-3:], "verifiedServer": creds.get("server"), "shard": SHARD, "resolvedSymbol": broker_symbol, "requestedSymbol": symbol_req, "accountCurrency": pr[0].get("accountCurrency"), "isCent": pr[0].get("isCent"), "currencyScale": _scale, "contractSize": pr[0].get("contractSize"), "volumeMin": pr[0].get("volumeMin"), "volumeStep": pr[0].get("volumeStep"), "volumeMax": pr[0].get("volumeMax"), "tickSize": pr[0].get("tickSize"), "tickValue": pr[0].get("tickValue"), "lastCycleAt": _iso_now(), "error": None, "configRunId": cfg.get("runId"),  "trailActive": decision.get("trailActive"), "trailBasketKey": decision.get("trailBasketKey"), "trailPeak": decision.get("trailPeak"), "trailFloor": decision.get("trailFloor"), "trailTrigger": decision.get("trailTrigger"), "trailSlPrice": decision.get("trailSlPrice"), "pair": cfg.get("pair"), "rrNextLot": decision.get("rrNextLot", state.get("rrNextLot")), "rrStreak": decision.get("rrStreak", state.get("rrStreak")), "rrLastTicket": decision.get("rrLastTicket", state.get("rrLastTicket")), "rrRiskUsd": decision.get("rrRiskUsd", state.get("rrRiskUsd"))})
+                              "botModel": bot_model, "magic": bot_magic, "verifiedLogin": "***"+str(creds.get("login"))[-3:], "verifiedServer": creds.get("server"), "shard": SHARD, "resolvedSymbol": broker_symbol, "requestedSymbol": symbol_req, "accountCurrency": pr[0].get("accountCurrency"), "isCent": pr[0].get("isCent"), "currencyScale": _scale, "contractSize": pr[0].get("contractSize"), "volumeMin": pr[0].get("volumeMin"), "volumeStep": pr[0].get("volumeStep"), "volumeMax": pr[0].get("volumeMax"), "tickSize": pr[0].get("tickSize"), "tickValue": pr[0].get("tickValue"), "lastCycleAt": _iso_now(), "error": None, "configRunId": cfg.get("runId"),  "trailActive": decision.get("trailActive"), "trailBasketKey": decision.get("trailBasketKey"), "trailPeak": decision.get("trailPeak"), "trailFloor": decision.get("trailFloor"), "trailTrigger": decision.get("trailTrigger"), "trailSlPrice": decision.get("trailSlPrice"), "pair": cfg.get("pair"), "rrNextLot": decision.get("rrNextLot", state.get("rrNextLot")), "rrStreak": decision.get("rrStreak", state.get("rrStreak")), "rrLastTicket": decision.get("rrLastTicket", state.get("rrLastTicket")), "rrRiskUsd": decision.get("rrRiskUsd", state.get("rrRiskUsd")), "crossRunId": decision.get("crossRunId", state.get("crossRunId")), "crossBuyLot": decision.get("crossBuyLot", state.get("crossBuyLot")), "crossSellLot": decision.get("crossSellLot", state.get("crossSellLot")), "crossBuyDeficit": decision.get("crossBuyDeficit", state.get("crossBuyDeficit")), "crossSellDeficit": decision.get("crossSellDeficit", state.get("crossSellDeficit")), "crossPyramidDone": decision.get("crossPyramidDone", state.get("crossPyramidDone")), "crossLastEntryAt": decision.get("crossLastEntryAt", state.get("crossLastEntryAt")), "crossProcessedDeals": decision.get("crossProcessedDeals", state.get("crossProcessedDeals"))})
             if decision.get("commandAck"): new_state["commandAck"] = decision["commandAck"]
             if decision.get("disableBot"): new_state["disableBot"] = True; new_state["status"] = "stopped"
             api("/v1/worker/bot/state", body={"accountId": account_id, "userId": row.get("userId"), "state": new_state}, timeout=30)
