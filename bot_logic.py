@@ -151,6 +151,7 @@ MODELS={
  'm27':{'magic':770004,'label':'M27 style'},
  'lightning':{'magic':770005,'label':'Lightning Scalper style'},
  'rr13':{'magic':770006,'label':'1:3 RR Martingale'},
+ 'cross106':{'magic':770007,'label':'106 v2 Hedged Cross'},
 }
 def _decide_style(positions,price,config,realized_today,closes,model,lot,max_trades,base_tp,extra_tp,step_lo,step_hi,flip_score,min_score=0):
     cfg=config or {}; pos=sorted(positions or [],key=lambda p:p.get('time') or 0)
@@ -258,4 +259,144 @@ def decide_model(model,positions,price,config,state=None,realized_today=0.0,clos
     if m=='m27': return decide_m27(positions,price,config,state,realized_today,closes=closes)
     if m=='lightning': return decide_lightning(positions,price,config,state,realized_today,closes=closes)
     if m=='rr13': return decide_rr13(positions,price,config,state,realized_today,closes=closes)
+    if m=='cross106': return decide_cross106(positions,price,config,state,realized_today,closes=closes)
     return decide(positions,price,config,state,realized_today,closes=closes)
+
+# --- 106 v2 Hedged Cross Bracket (merged Exness + JustMarkets editions) ---
+# Faithful port of 106_v2.mq5 / 106_v2_JustMarkets.mq5 (same strategy;
+# JustMarkets edition adds digit-agnostic pip scaling + smart filling,
+# both handled here / in mt5_pool._send). Defaults: base 0.01/leg,
+# SL 200 pips, BE trigger 35 lock 8, trail start 50 gap 35 (x1.35 in
+# deficit), re-entry 15s, recovery x2 cap 0.40, pyramid 1x, full-recovery
+# close at deficit+$0.50, margin cap 35% free. Designed for XAUUSD
+# (200 pips = $2.00 gold); pip distances kept faithful on BTCUSD too.
+def _cross_norm(lot,cfg):
+    vmin=float(cfg.get('_volumeMin') or 0.01); vmax=float(cfg.get('_volumeMax') or 100)
+    vstep=float(cfg.get('_volumeStep') or 0.01) or 0.01
+    v=round(round(float(lot)/vstep)*vstep,8)
+    return round(max(vmin,min(vmax,v)),2) if vstep>=0.01 else max(vmin,min(vmax,v))
+
+def decide_cross106(positions,price,config,state=None,realized_today=0.0,closes=None):
+    cfg=config or {}; st=state or {}
+    pos=sorted(positions or [],key=lambda p:p.get('time') or 0)
+    profit=sum(float(p.get('profit') or 0) for p in pos)
+    base=_cross_norm(0.01,cfg); cap=0.40
+    # Fresh Start (new runId) resets deficits/lots like EA OnInit.
+    run_id=cfg.get('runId')
+    fresh = bool(run_id) and st.get('crossRunId')!=run_id
+    if fresh:
+        buy_lot=sell_lot=base; buy_def=sell_def=0.0; pyramid=False; last_entry=0; processed=[]
+    else:
+        buy_lot=float(st.get('crossBuyLot') or base); sell_lot=float(st.get('crossSellLot') or base)
+        buy_def=float(st.get('crossBuyDeficit') or 0); sell_def=float(st.get('crossSellDeficit') or 0)
+        pyramid=bool(st.get('crossPyramidDone')); last_entry=float(st.get('crossLastEntryAt') or 0)
+        processed=[str(x) for x in (st.get('crossProcessedDeals') or [])]
+    # Per-side deficit accounting from newly closed deals (EA OnTradeTransaction).
+    # Deal side is opposite the closed position: closing BUY => sell deal.
+    for d in (cfg.get('_closedDeals') or []):
+        did=str(d.get('id'))
+        if did in processed: continue
+        processed.append(did)
+        p=float(d.get('profit') or 0); was_buy=str(d.get('side')).lower()=='sell'
+        if was_buy:
+            if p<0: buy_def+=abs(p); buy_lot=_cross_norm(min(cap,buy_lot*2.0),cfg)
+            elif p>0:
+                buy_def=max(0.0,buy_def-p)
+                if buy_def<=0.005: buy_def=0.0; buy_lot=base
+        else:
+            if p<0: sell_def+=abs(p); sell_lot=_cross_norm(min(cap,sell_lot*2.0),cfg)
+            elif p>0:
+                sell_def=max(0.0,sell_def-p)
+                if sell_def<=0.005: sell_def=0.0; sell_lot=base
+    processed=processed[-200:]
+    def out(**kw):
+        d={'botModel':'cross106','profit':round(profit,2),'level':len(pos),
+           'crossRunId':run_id,'crossBuyLot':buy_lot,'crossSellLot':sell_lot,
+           'crossBuyDeficit':round(buy_def,2),'crossSellDeficit':round(sell_def,2),
+           'crossPyramidDone':pyramid,'crossLastEntryAt':last_entry,
+           'crossProcessedDeals':processed,
+           'target':round(max(buy_def,sell_def)+0.50,2) if max(buy_def,sell_def)>0 else None}
+        d.update(kw); return d
+    if cfg.get('command')=='close_basket':
+        return out(action='close_basket' if pos else 'none',reason='stop',commandAck='close_basket',disableBot=True)
+    if not cfg.get('enabled'):
+        return out(action='none',reason='disabled')
+    _b=cfg.get('sessionBaselineRealized'); rs=(realized_today-float(_b)) if _b is not None else realized_today
+    tgt=float(cfg.get('dailyTargetProfitUsd') or 0); sess_sl=float(cfg.get('dailyLossLimitUsd') or 25)
+    if tgt>0 and rs+profit>=tgt:
+        return out(action='close_basket' if pos else 'none',reason='daily_target_reached',disableBot=True,realizedSession=round(rs,2))
+    if rs+profit<=-abs(sess_sl):
+        return out(action='close_basket' if pos else 'none',reason='daily_loss_stop',disableBot=True,realizedSession=round(rs,2))
+    bid=float(cfg.get('_bid') or price or 0); ask=float(cfg.get('_ask') or price or 0)
+    point=float(cfg.get('_point') or 0.01); digits=int(cfg.get('_digits') or 2)
+    pip=point*10.0 if digits in (3,5) else point
+    min_dist=(max(int(cfg.get('_stopsLevel') or 0),int(cfg.get('_freezeLevel') or 0),10)+5)*point
+    now=float(cfg.get('_now') or 0)
+    if not pos:
+        pyramid=False
+        if buy_def<=0: buy_lot=base
+        if sell_def<=0: sell_lot=base
+        if last_entry and now and (now-last_entry)<15:
+            return out(action='none',reason='cross_reentry_wait')
+        bl=_cross_norm(buy_lot,cfg); sl_=_cross_norm(sell_lot,cfg)
+        # Margin cap: shrink larger recovery leg step by step (EA OpenCross).
+        free=float(cfg.get('_freeMargin') or 0)
+        mb=float(cfg.get('_marginPerLotBuy') or 0); ms=float(cfg.get('_marginPerLotSell') or 0)
+        vstep=float(cfg.get('_volumeStep') or 0.01) or 0.01
+        if free>0 and (mb>0 or ms>0):
+            while (bl>base or sl_>base) and (bl*mb+sl_*ms)>(free*0.35):
+                if bl>=sl_ and bl>base: bl=_cross_norm(bl-vstep,cfg)
+                elif sl_>base: sl_=_cross_norm(sl_-vstep,cfg)
+                else: break
+            if (bl*mb+sl_*ms)>(free*0.35):
+                return out(action='none',reason='cross_margin_cap')
+        if not bid or not ask:
+            return out(action='none',reason='waiting')
+        dist=max(200.0*pip,min_dist)
+        last_entry=now or last_entry
+        return out(action='open',reason='cross_entry',side='buy+sell',volume=bl,
+                   crossLastEntryAt=last_entry,crossPyramidDone=False,
+                   openOrders=[{'side':'buy','volume':bl,'slPrice':round(ask-dist,digits)},
+                               {'side':'sell','volume':sl_,'slPrice':round(bid+dist,digits)}])
+    if len(pos)==1:
+        p=pos[0]; is_buy=str(p.get('type') or 'buy').lower() in ('buy','0')
+        side_def=buy_def if is_buy else sell_def
+        if side_def>0 and profit>=side_def+0.50:
+            return out(action='close_basket',reason='cross_full_recovery')
+        # Survivor breakeven lock + trailing + recovery pyramid.
+        be_trig=max(35.0*pip,min_dist); be_lock=8.0*pip; trail_act=max(50.0*pip,be_trig)
+        open_px=float(p.get('priceOpen') or 0); cur_sl=float(p.get('stopLoss') or 0)
+        vol=float(p.get('volume') or base)
+        modify=[]; orders=[]
+        if is_buy:
+            gap=max(35.0*pip,min_dist)
+            if buy_def>0: gap=max(gap,35.0*1.35*pip)
+            pd=bid-open_px; desired=0.0
+            if pd>=trail_act: desired=round(bid-gap,digits)
+            elif pd>=be_trig: desired=round(open_px+be_lock,digits)
+            if desired>open_px and desired<bid-min_dist and (cur_sl<=0 or desired>cur_sl+point*2):
+                modify.append({'ticket':p.get('ticket'),'slPrice':desired})
+            if (not pyramid) and buy_def>0 and cur_sl>open_px and pd>=trail_act:
+                add=_cross_norm(min(cap,vol*1.0),cfg)
+                orders.append({'side':'buy','volume':add,
+                               'slPrice':round(ask-max(70.0*pip,min_dist),digits)})
+                pyramid=True
+        else:
+            gap=max(35.0*pip,min_dist)
+            if sell_def>0: gap=max(gap,35.0*1.35*pip)
+            pd=open_px-ask; desired=0.0
+            if pd>=trail_act: desired=round(ask+gap,digits)
+            elif pd>=be_trig: desired=round(open_px-be_lock,digits)
+            if 0<desired<open_px and desired>ask+min_dist and (cur_sl<=0 or desired<cur_sl-point*2):
+                modify.append({'ticket':p.get('ticket'),'slPrice':desired})
+            if (not pyramid) and sell_def>0 and 0<cur_sl<open_px and pd>=trail_act:
+                add=_cross_norm(min(cap,vol*1.0),cfg)
+                orders.append({'side':'sell','volume':add,
+                               'slPrice':round(bid+max(70.0*pip,min_dist),digits)})
+                pyramid=True
+        if orders:
+            return out(action='open',reason='cross_pyramid_'+orders[0]['side'],
+                       side=orders[0]['side'],volume=orders[0]['volume'],
+                       openOrders=orders,modifyOrders=modify)
+        return out(action='none',reason='cross_survivor',modifyOrders=modify)
+    return out(action='none',reason='cross_bracket_open')
