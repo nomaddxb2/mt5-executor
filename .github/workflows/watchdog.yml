@@ -16,7 +16,7 @@ jobs:
       - name: Dispatch warm worker if none is online
         shell: bash
         env:
-          MT5_API_URL: ${{ secrets.MT5_API_URL }}
+          MT5_API_URL: https://mt5-bridge.kagujjestream.workers.dev
           MT5_DISPATCH_TOKEN: ${{ secrets.MT5_DISPATCH_TOKEN }}
         run: |
           set -euo pipefail
