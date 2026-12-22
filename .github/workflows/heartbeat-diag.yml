@@ -1,0 +1,17 @@
+name: mt5-heartbeat-diag
+on: {workflow_dispatch: {}}
+permissions: {contents: read}
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - shell: bash
+        env:
+          MT5_API_URL: https://mt5-bridge.kagujjestream.workers.dev
+          MT5_WORKER_SECRET: ${{ secrets.MT5_WORKER_SECRET }}
+        run: |
+          set -x
+          curl -sS -m 60 -w '\nHTTP %{http_code} time %{time_total}\n' -X POST "$MT5_API_URL/v1/worker/heartbeat" -H "X-Worker-Secret: $MT5_WORKER_SECRET" -H 'Content-Type: application/json' -d "{\"workerId\":\"diag-${{ github.run_id }}\",\"shard\":0,\"shards\":1,\"version\":\"diag\",\"models\":[\"cross106\"],\"dryRun\":true}"
+          curl -sS -m 60 "$MT5_API_URL/v1/health" | head -c 2000; echo
+          python3 -c "import requests,os; r=requests.post(os.environ['MT5_API_URL']+'/v1/worker/heartbeat',headers={'X-Worker-Secret':os.environ['MT5_WORKER_SECRET']},json={'workerId':'diag-py-${{ github.run_id }}','shard':0,'shards':1,'version':'diag','models':['cross106'],'dryRun':True},timeout=60); print('py',r.status_code,r.text[:500])"
