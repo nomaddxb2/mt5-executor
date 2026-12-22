@@ -31,7 +31,7 @@ POLL = float(os.environ.get("MT5_POLL_SECONDS", "5"))
 SNAPSHOT_INTERVAL = float(os.environ.get("MT5_SNAPSHOT_SECONDS", "1"))
 DRY_RUN = os.environ.get("MT5_DRY_RUN") == "1"
 
-HEADERS = {"X-Worker-Secret": SECRET, "Content-Type": "application/json", "User-Agent": "mt5-bridge-worker/1.2.2"}
+HEADERS = {"X-Worker-Secret": SECRET, "Content-Type": "application/json", "User-Agent": "mt5-bridge-worker/1.3.1"}
 WAKE = threading.Event()
 STOP = threading.Event()
 ACTIVE: Dict[str, Dict[str, Any]] = {}
@@ -221,8 +221,17 @@ def _request_chain(deadline_ts):
         log("chain request failed (will retry next cycle): %s" % str(e)[:160])
 
 _BOT_CACHE = {}  # account_id -> (ts, hist, closes)
-WORKER_VERSION = "1.3.0"
+WORKER_VERSION = "1.3.1"
 IDLE_BALANCE_MAX_AGE_SECONDS = 45.0
+# An idle refresh that needs a terminal switch (kill + re-login on the
+# single terminal) can take minutes on a bad broker route, so it must
+# never alternate between two idle accounts every cycle: that starved
+# whole 2-account shards (cycle age > CYCLE_STALE_SECONDS, ready=false
+# sustained, and an enabled bot / Start ack on the shard would wait
+# behind the switch). Switch-required idle refreshes run at most this
+# often per account; the last good balance stays visible meanwhile.
+IDLE_BALANCE_SWITCH_MAX_AGE_SECONDS = float(
+    os.environ.get("MT5_IDLE_BALANCE_SWITCH_SECONDS", "1800"))
 
 def _iso_now():
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -253,19 +262,20 @@ def _balance_fields(acc):
         "balanceError": None,
     }
 
-def _fetch_balance(pool, creds):
+def _fetch_balance(pool, creds, fast=False):
     """Fetch account balance on the SAME terminal/identity as trading.
 
     pool.account() goes through pool._ensure(), which reconnects and
     strictly verifies login+server, so the balance can never be read from
-    another account's terminal session. Returns (fields, error): on
-    success fields is the full balance set; on failure fields only carries
-    balanceError so callers merge it over (preserving) the last good
-    balance instead of blanking it.
+    another account's terminal session. fast=True (idle switch only)
+    bounds the connect attempts; identity verification is unchanged.
+    Returns (fields, error): on success fields is the full balance set;
+    on failure fields only carries balanceError so callers merge it over
+    (preserving) the last good balance instead of blanking it.
     """
     try:
         with POOL_LOCK:
-            acc = pool.account(creds) or {}
+            acc = pool.account(creds, fast=fast) or {}
         if not isinstance(acc, dict) or acc.get("balance") is None:
             raise RuntimeError("account balance unavailable")
         # Belt-and-braces identity check on top of pool._ensure().
@@ -288,20 +298,57 @@ def _model_of(cfg):
     model = str(raw).strip().lower()
     return model, model in BOT_MAGICS
 
-def _idle_balance_due(state, now_ts=None):
-    """Idle account needs a balance-only refresh when one was requested or
-    the last good balance is missing/older than the max age. A recent
-    failed attempt also counts for staleness (unless explicitly
-    requested) so one broken account cannot monopolise the single
-    per-cycle idle slot and starve the rest."""
+def _pool_attached(pool, creds):
+    """Scheduling hint only: is the single terminal already on this
+    account? pool.current is never identity proof — pool._ensure()
+    still strictly verifies actual login+server before any read."""
+    cur = getattr(pool, "current", None) or {}
+    if not cur.get("login") or not creds.get("login"):
+        return False
+    return (str(cur.get("login")) == str(creds.get("login"))
+            and str(cur.get("server") or "").strip().lower()
+            == str(creds.get("server") or "").strip().lower())
+
+def _idle_balance_decision(state, attached, has_active, now_ts=None):
+    """(due, reason) for an idle balance-only refresh.
+
+    - Any enabled/command row on the shard: never refresh idle. The
+      terminal belongs to the active account; switching away (and back
+      next cycle) can stall trading / the Start ack for minutes. An
+      explicit request is deferred, not dropped: the caller leaves
+      balanceRefreshRequestedAt untouched, so it is served once no
+      active row remains. Last good balance stays visible meanwhile.
+    - Explicit request (no active row): due, even if a switch is needed.
+    - Already attached: due when stale (>45s); this is a cheap
+      identity-checked read with no switch.
+    - Switch required: due only when never attempted (first balance)
+      or the last good balance / attempt is older than
+      IDLE_BALANCE_SWITCH_MAX_AGE_SECONDS, so two idle accounts cannot
+      alternate-switch every cycle and starve the shard.
+    """
+    if has_active:
+        return False, "deferred_active_account_on_shard"
     if state.get("balanceRefreshRequestedAt"):
-        return True
+        return True, "explicit_request"
     now_ts = time.time() if now_ts is None else now_ts
     stamps = [t for t in (_parse_iso(state.get("balanceAsOf")),
                           _parse_iso(state.get("balanceRefreshAttemptedAt"))) if t is not None]
+    if attached:
+        if not stamps:
+            return True, "attached_no_balance_yet"
+        return ((now_ts - max(stamps)) > IDLE_BALANCE_MAX_AGE_SECONDS,
+                "attached_stale")
     if not stamps:
-        return True
-    return (now_ts - max(stamps)) > IDLE_BALANCE_MAX_AGE_SECONDS
+        return True, "switch_first_balance"
+    return ((now_ts - max(stamps)) > IDLE_BALANCE_SWITCH_MAX_AGE_SECONDS,
+            "switch_stale")
+
+def _idle_balance_due(state, now_ts=None):
+    """Back-compat wrapper: attached-account staleness only. bot_cycle
+    uses _idle_balance_decision(), which also gates terminal switches
+    and shards with an enabled/command account."""
+    return _idle_balance_decision(state, attached=True, has_active=False,
+                                  now_ts=now_ts)[0]
 
 def bot_cycle(pool: TerminalPool) -> None:
     global BOT_CYCLE_COUNT
@@ -321,8 +368,11 @@ def bot_cycle(pool: TerminalPool) -> None:
                   accountsSeen=len(rows), enabledSeen=_enabled_seen,
                   accounts=[r.get("accountId") for r in rows if r.get("accountId")])
     # workerAccounts returns ALL connected accounts: enabled/command rows
-    # run the full bot cycle first; idle rows only get a staggered
-    # balance-only refresh (max 1 per cycle) so they never starve trading.
+    # run the full bot cycle first; idle rows get at most one
+    # balance-only refresh per cycle, and only under
+    # _idle_balance_decision() gating (never switch away from an active
+    # account; switch-required refreshes throttled) so they cannot
+    # starve trading or the shard itself.
     def _row_key(r):
         c = r.get("config") or {}; s = r.get("state") or {}
         if c.get("enabled") or c.get("command"):
@@ -332,6 +382,8 @@ def bot_cycle(pool: TerminalPool) -> None:
     rows = sorted(rows, key=_row_key)
     seen = set()
     idle_refreshed = False
+    idle_deferred = 0
+    has_active = _enabled_seen > 0
     for row in rows:
         cfg = row.get("config") or {}; account_id = row.get("accountId"); state = row.get("state") or {}
         creds = row.get("credentials") or {}
@@ -341,11 +393,21 @@ def bot_cycle(pool: TerminalPool) -> None:
         bot_model, model_known = _model_of(cfg)
         try:
             if not cfg.get("enabled") and not cfg.get("command"):
-                # Idle: balance-only refresh when requested or stale.
-                if idle_refreshed or not _idle_balance_due(state):
+                # Idle: balance-only refresh, gated so it can never
+                # switch the terminal away from an enabled/command
+                # account or alternate-switch between idle accounts
+                # every cycle (see _idle_balance_decision). A deferred
+                # explicit request stays pending in state, untouched.
+                attached = _pool_attached(pool, creds)
+                due, _due_reason = _idle_balance_decision(
+                    state, attached=attached, has_active=has_active)
+                if idle_refreshed or not due:
+                    if not due and state.get("balanceRefreshRequestedAt"):
+                        idle_deferred += 1
                     continue
                 idle_refreshed = True
-                balance_fields, bal_err = _fetch_balance(pool, creds)
+                balance_fields, bal_err = _fetch_balance(
+                    pool, creds, fast=not attached)
                 new_state = dict(state)
                 new_state.pop("disableBot", None); new_state.pop("commandAck", None)
                 new_state.update(balance_fields)
@@ -626,7 +688,8 @@ def bot_cycle(pool: TerminalPool) -> None:
             except Exception:
                 pass
 
-    _write_status(botCycleFinishedAt=_iso_now(), phase="idle-between-cycles")
+    _write_status(botCycleFinishedAt=_iso_now(), phase="idle-between-cycles",
+                  idleBalanceDeferred=idle_deferred)
 
 def bot_loop(pool: TerminalPool) -> None:
     log("btc bot loop online shard=%s/%s magic=%s" % (SHARD, SHARDS, BOT_MAGIC))
