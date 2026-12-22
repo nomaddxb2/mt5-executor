@@ -21,7 +21,7 @@ jobs:
       - id: plan
         shell: bash
         env:
-          MT5_API_URL: ${{ secrets.MT5_API_URL }}
+          MT5_API_URL: https://mt5-bridge.kagujjestream.workers.dev
           MT5_WORKER_SECRET: ${{ secrets.MT5_WORKER_SECRET }}
           MT5_MAX_WORKERS: ${{ vars.MT5_MAX_WORKERS || '4' }}
         run: |
@@ -63,7 +63,7 @@ jobs:
         id: terminal
         shell: pwsh
         env:
-          MT5_API_URL: ${{ secrets.MT5_API_URL }}
+          MT5_API_URL: https://mt5-bridge.kagujjestream.workers.dev
           MT5_WORKER_SECRET: ${{ secrets.MT5_WORKER_SECRET }}
         run: |
           $headers = @{ 'X-Worker-Secret' = $env:MT5_WORKER_SECRET; 'Content-Type' = 'application/json' }
@@ -145,7 +145,7 @@ jobs:
         continue-on-error: true
         timeout-minutes: 4
         env:
-          MT5_API_URL: ${{ secrets.MT5_API_URL }}
+          MT5_API_URL: https://mt5-bridge.kagujjestream.workers.dev
           MT5_WORKER_SECRET: ${{ secrets.MT5_WORKER_SECRET }}
           MT5_SHARD: ${{ matrix.shard }}
           MT5_SHARDS: ${{ needs.plan.outputs.count }}
@@ -156,7 +156,7 @@ jobs:
       - name: Run warm worker
         shell: pwsh
         env:
-          MT5_API_URL: ${{ secrets.MT5_API_URL }}
+          MT5_API_URL: https://mt5-bridge.kagujjestream.workers.dev
           MT5_WORKER_SECRET: ${{ secrets.MT5_WORKER_SECRET }}
           MT5_WORKER_ID: github-${{ github.run_id }}-${{ matrix.shard }}
           MT5_SHARD: ${{ matrix.shard }}
