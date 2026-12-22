@@ -307,7 +307,7 @@ class TerminalPool:
             print("[mt5-pool] account=%s server=%s trade_allowed=%s connected=%s" % (
                 getattr(ai, "login", None), getattr(ai, "server", None),
                 getattr(ti, "trade_allowed", None), getattr(ti, "connected", None)), flush=True)
-            return self._identity_ok(credentials)
+            return self._identity_ok(credentials) and ti is not None and bool(getattr(ti, "trade_allowed", False))
         # Attach to terminal mt5_boot logged in via start.ini (direct
         # initialize login IPC-times-out on JustMarkets; ini route works).
         try:
