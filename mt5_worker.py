@@ -166,8 +166,62 @@ BOT2_MAGIC = 770002
 BOT_MAGICS = {k:v["magic"] for k,v in MODELS.items()}
 BOT_TIMEFRAMES = {"bot1":"M15","bot2":"M5","axiom":"M5","m27":"M15","lightning":"H1","rr13":"M15","cross106":"M15"}
 BOT_CYCLE_COUNT = 0
+# Parent->heartbeat-child status file: the heartbeat child process cannot
+# see ACTIVE/BOT_CYCLE_COUNT in the parent, and a bare heartbeat only
+# proved the child was alive while the main bot loop could be hung in
+# MT5 IPC. The parent publishes cycle/deadline/account status here; the
+# child reports ready=false once the last cycle start/finish is stale.
+import re as _re, tempfile as _tempfile
+STATUS_FILE = os.environ.get("MT5_STATUS_FILE") or os.path.join(
+    _tempfile.gettempdir(), "mt5-worker-%s.json" % _re.sub(r"[^A-Za-z0-9_-]", "_", WORKER_ID))
+CYCLE_STALE_SECONDS = float(os.environ.get("MT5_CYCLE_STALE_SECONDS", "300"))
+CHAIN_LEAD_SECONDS = float(os.environ.get("MT5_CHAIN_LEAD_SECONDS", "900"))
+_STATUS = {"phase": "booting", "ready": False}
+DEADLINE_TS = None
+_CHAIN_REQUESTED = False
+
+def _write_status(**kw):
+    _STATUS.update(kw)
+    try:
+        tmp = STATUS_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(_STATUS, f)
+        os.replace(tmp, STATUS_FILE)
+    except Exception:
+        pass
+
+def _read_status():
+    try:
+        with open(STATUS_FILE) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+def _request_chain(deadline_ts):
+    """Ask the bridge (worker-auth) to dispatch the successor generation
+    ~CHAIN_LEAD_SECONDS before this worker ends, so it is already queued
+    behind the per-shard concurrency group when this job finishes. This
+    must not rely on a post-job workflow step, which a job timeout/cancel
+    can skip. Server debounces, so every shard may ask."""
+    global _CHAIN_REQUESTED
+    if _CHAIN_REQUESTED or deadline_ts is None:
+        return
+    remaining = deadline_ts - time.time()
+    if remaining > CHAIN_LEAD_SECONDS or remaining < 30:
+        return
+    try:
+        row = api("/v1/worker/chain-request",
+                  body={"workerId": WORKER_ID, "shard": SHARD, "shards": SHARDS,
+                        "deadlineAt": datetime.fromtimestamp(deadline_ts, timezone.utc).isoformat()},
+                  timeout=20)
+        log("chain successor requested remaining=%.0fs result=%s" % (remaining, row))
+        _CHAIN_REQUESTED = True
+        _write_status(chainRequestedAt=_iso_now(), chainResult=row)
+    except Exception as e:
+        log("chain request failed (will retry next cycle): %s" % str(e)[:160])
+
 _BOT_CACHE = {}  # account_id -> (ts, hist, closes)
-WORKER_VERSION = "1.2.2"
+WORKER_VERSION = "1.3.0"
 IDLE_BALANCE_MAX_AGE_SECONDS = 45.0
 
 def _iso_now():
@@ -252,10 +306,20 @@ def _idle_balance_due(state, now_ts=None):
 def bot_cycle(pool: TerminalPool) -> None:
     global BOT_CYCLE_COUNT
     BOT_CYCLE_COUNT += 1
+    _write_status(phase="cycling", botCycleCount=BOT_CYCLE_COUNT,
+                  botCycleStartedAt=_iso_now())
     try:
         rows = api("/v1/worker/bot/accounts", body={"shard": SHARD, "shards": SHARDS}, timeout=30).get("accounts") or []
     except Exception as e:
-        log("bot accounts failed: %s" % e); return
+        log("bot accounts failed: %s" % e)
+        _write_status(ready=False, lastAccountsError=str(e)[:200],
+                      botCycleFinishedAt=_iso_now())
+        return
+    _enabled_seen = sum(1 for r in rows if (r.get("config") or {}).get("enabled")
+                        or (r.get("config") or {}).get("command"))
+    _write_status(ready=True, lastAccountsOkAt=_iso_now(), lastAccountsError=None,
+                  accountsSeen=len(rows), enabledSeen=_enabled_seen,
+                  accounts=[r.get("accountId") for r in rows if r.get("accountId")])
     # workerAccounts returns ALL connected accounts: enabled/command rows
     # run the full bot cycle first; idle rows only get a staggered
     # balance-only refresh (max 1 per cycle) so they never starve trading.
@@ -292,6 +356,7 @@ def bot_cycle(pool: TerminalPool) -> None:
                     "blocked": not model_known,
                     "balanceRefreshRequestedAt": None,
                     "balanceRefreshAttemptedAt": _iso_now(),
+                    "lastIdleBalanceAt": _iso_now(), "workerId": WORKER_ID,
                 })
                 if not model_known:
                     new_state.update({"reason": "unknown_bot_model", "botModel": bot_model,
@@ -364,9 +429,14 @@ def bot_cycle(pool: TerminalPool) -> None:
                 continue
             try:
                 api("/v1/worker/bot/state", body={"accountId": account_id, "userId": row.get("userId"),
-                    "state": dict(state, status="connecting", error=None, lastCycleAt=_iso_now())}, timeout=15)
+                    "state": dict(state, status="connecting", error=None, lastCycleAt=_iso_now(),
+                                  configRunId=cfg.get("runId"), workerId=WORKER_ID, shard=SHARD,
+                                  startAckAt=_iso_now(), startAckRunId=cfg.get("runId"))}, timeout=15)
             except Exception:
                 pass
+            opened_orders = []
+            order_verify = None
+            close_verify = None
             symbol_req = cfg.get("symbol") or "BTCUSDm"
             bot_magic = BOT_MAGICS[bot_model]
             with POOL_LOCK:
@@ -443,15 +513,53 @@ def bot_cycle(pool: TerminalPool) -> None:
                         except Exception as e: log("bot SL modify failed: %s" % str(e)[:160])
                 if action == "open" and not DRY_RUN:
                     _orders=decision.get("openOrders") or [{"side":decision["side"],"volume":decision["volume"],"slPrice":decision.get("slPrice"),"tpPrice":decision.get("tpPrice")}]
+                    _pre_tickets = {p["ticket"] for p in positions}
                     for _o in _orders:
-                        pool.open_position(creds, {"symbol": broker_symbol, "side": _o["side"], "volume": _o["volume"],
+                        _res = pool.open_position(creds, {"symbol": broker_symbol, "side": _o["side"], "volume": _o["volume"],
                                                    "magic": bot_magic, "comment": "♻️KAGUJJE +256707646387💪🏾",
                                                    "sl": _o.get("slPrice") or 0, "tp": _o.get("tpPrice") or 0})
-                        log("bot opened %s %s %s" % (_o["side"], _o["volume"], broker_symbol))
+                        _ord = (_res or {}).get("order") or {}
+                        opened_orders.append({"side": _o["side"], "volume": _o["volume"],
+                                              "ticket": _ord.get("ticket"), "deal": _ord.get("deal"),
+                                              "retcode": _ord.get("retcode")})
+                        log("bot opened %s %s %s ticket=%s" % (_o["side"], _o["volume"], broker_symbol, _ord.get("ticket")))
+                    # First-order verify: re-read positions on the same
+                    # verified terminal. Never re-open on a verify miss
+                    # (duplicate risk); record it and let the next
+                    # positions-based cycle decide.
+                    try:
+                        _now_pos = [p for p in pool.positions(creds)
+                                    if int(p.get("magic") or 0) == bot_magic
+                                    and str(p.get("symbol") or "").upper() == str(broker_symbol).upper()]
+                        _new_pos = [p for p in _now_pos if p.get("ticket") not in _pre_tickets]
+                        _matched = 0
+                        for _o in opened_orders:
+                            if any(str(p.get("side") or "").lower() == str(_o["side"]).lower()
+                                   and abs(float(p.get("volume") or 0) - float(_o["volume"])) < 1e-9
+                                   for p in _new_pos):
+                                _matched += 1
+                        order_verify = {"ok": _matched >= len(opened_orders),
+                                        "expected": len(opened_orders), "matched": _matched,
+                                        "newTickets": [p.get("ticket") for p in _new_pos],
+                                        "at": _iso_now()}
+                    except Exception as _ve:
+                        order_verify = {"ok": None, "expected": len(opened_orders),
+                                        "error": str(_ve)[:200], "at": _iso_now()}
+                    if order_verify.get("ok") is not True:
+                        log("ORDER VERIFY not confirmed account=%s verify=%s" % (account_id, order_verify))
                 elif action == "close_basket" and not DRY_RUN:
+                    _closing = [pos["ticket"] for pos in positions]
                     for pos in positions:
                         pool.close_position(creds, {"ticket": pos["ticket"], "comment": "♻️KAGUJJE +256707646387💪🏾"})
-                    log("bot closed basket %s positions reason=%s" % (len(positions), decision.get("reason")))
+                    try:
+                        _left = [p.get("ticket") for p in pool.positions(creds)
+                                 if p.get("ticket") in _closing]
+                        close_verify = {"ok": not _left, "expected": len(_closing),
+                                        "remainingTickets": _left, "at": _iso_now()}
+                    except Exception as _ve:
+                        close_verify = {"ok": None, "expected": len(_closing),
+                                        "error": str(_ve)[:200], "at": _iso_now()}
+                    log("bot closed basket %s positions reason=%s verify=%s" % (len(positions), decision.get("reason"), close_verify))
                 elif decision.get("trailActive") and decision.get("trailSlPrice") and not DRY_RUN:
                     # Weighted basket SL: same price all positions, only move
                     # in profit direction and only if broker distance allows.
@@ -484,6 +592,14 @@ def bot_cycle(pool: TerminalPool) -> None:
             new_state["blocked"] = bool(decision.get("blocked"))
             new_state["balanceRefreshRequestedAt"] = None
             new_state["balanceRefreshAttemptedAt"] = _iso_now()
+            new_state["workerId"] = WORKER_ID
+            new_state["startAckRunId"] = cfg.get("runId")
+            if opened_orders: new_state["openedOrders"] = opened_orders
+            if order_verify is not None:
+                new_state["orderVerify"] = order_verify
+                if order_verify.get("ok") is False:
+                    new_state["error"] = "order_verify_failed: opened order not found in positions re-read; not re-opened automatically"
+            if close_verify is not None: new_state["closeVerify"] = close_verify
             if decision.get("commandAck"): new_state["commandAck"] = decision["commandAck"]
             if decision.get("disableBot"): new_state["disableBot"] = True; new_state["status"] = "stopped"
             api("/v1/worker/bot/state", body={"accountId": account_id, "userId": row.get("userId"), "state": new_state}, timeout=30)
@@ -494,7 +610,14 @@ def bot_cycle(pool: TerminalPool) -> None:
             log("bot cycle failed: %s" % str(e)[:200])
             try:
                 err_state = dict({k:v for k,v in state.items() if k not in ("disableBot","commandAck")},
-                                 status="error", error=str(e)[:300], lastCycleAt=_iso_now())
+                                 status="error", error=str(e)[:300], lastCycleAt=_iso_now(),
+                                 configRunId=cfg.get("runId"), workerId=WORKER_ID, shard=SHARD)
+                try:
+                    if opened_orders:
+                        err_state["openedOrders"] = opened_orders
+                        err_state["partialOpen"] = True
+                except Exception:
+                    pass
                 err_state.update(balance_fields)
                 if err_state.get("accountCurrency") is None and state.get("accountCurrency"):
                     err_state["accountCurrency"] = state["accountCurrency"]
@@ -502,6 +625,8 @@ def bot_cycle(pool: TerminalPool) -> None:
                     "state": err_state}, timeout=20)
             except Exception:
                 pass
+
+    _write_status(botCycleFinishedAt=_iso_now(), phase="idle-between-cycles")
 
 def bot_loop(pool: TerminalPool) -> None:
     log("btc bot loop online shard=%s/%s magic=%s" % (SHARD, SHARDS, BOT_MAGIC))
@@ -516,6 +641,15 @@ def heartbeat_loop(pool=None) -> None:
         try:
             with ACTIVE_LOCK:
                 accounts = list(ACTIVE.keys())
+            st = _read_status()
+            if not accounts:
+                accounts = st.get("accounts") or []
+            stamps = [t for t in (_parse_iso(st.get("botCycleStartedAt")),
+                                  _parse_iso(st.get("botCycleFinishedAt"))) if t]
+            cycle_age = (time.time() - max(stamps)) if stamps else None
+            # Ready only if the parent bot loop cycled recently; a live
+            # heartbeat child with a hung main thread reports ready=false.
+            ready = bool(st.get("ready")) and cycle_age is not None and cycle_age <= CYCLE_STALE_SECONDS
             row = api(
                 "/v1/worker/heartbeat",
                 body={
@@ -527,6 +661,15 @@ def heartbeat_loop(pool=None) -> None:
                     "models": list(MODELS),
                     "gitSha": os.environ.get("GITHUB_SHA") or None,
                     "dryRun": DRY_RUN,
+                    "ready": ready,
+                    "phase": st.get("phase") or "booting",
+                    "botCycleAt": st.get("botCycleFinishedAt") or st.get("botCycleStartedAt"),
+                    "botCycleAgeSec": round(cycle_age, 1) if cycle_age is not None else None,
+                    "botCycleCount": st.get("botCycleCount"),
+                    "accountsSeen": st.get("accountsSeen"),
+                    "enabledSeen": st.get("enabledSeen"),
+                    "deadlineAt": st.get("deadlineAt"),
+                    "chainRequestedAt": st.get("chainRequestedAt"),
                 },
                 timeout=25,
             )
@@ -642,7 +785,12 @@ def main() -> int:
     threading.Thread(target=snapshot_loop, args=(pool,), daemon=True).start()
     threading.Thread(target=realtime_loop, daemon=True).start()
 
+    global DEADLINE_TS
     deadline = time.time() + DURATION
+    DEADLINE_TS = deadline
+    _write_status(phase="booting", ready=False,
+                  deadlineAt=datetime.fromtimestamp(deadline, timezone.utc).isoformat(),
+                  startedAt=_iso_now())
     def claim_loop():
         processed = 0
         while time.time() < deadline and not STOP.is_set():
@@ -665,11 +813,13 @@ def main() -> int:
     # generic terminal); mt5_boot (main thread) connects fine.
     try:
         while time.time() < deadline:
+            _request_chain(deadline)
             bot_cycle(pool)
             STOP.wait(5)
     except KeyboardInterrupt:
         pass
     finally:
+        _write_status(phase="finished", ready=False)
         STOP.set()
         try:
             if hb_child and hb_child.poll() is None: hb_child.terminate()
