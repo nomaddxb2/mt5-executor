@@ -586,7 +586,7 @@ def bot_cycle(pool: TerminalPool) -> None:
                                                    "sl": _o.get("slPrice") or 0, "tp": _o.get("tpPrice") or 0})
                         _ord = (_res or {}).get("order") or {}
                         opened_orders.append({"side": _o["side"], "volume": _o["volume"],
-                                              "ticket": _ord.get("ticket"), "deal": _ord.get("deal"),
+                                              "ticket": _ord.get("ticket"), "deal": _ord.get("deal"), "comment": trade_comment(bot_model),
                                               "retcode": _ord.get("retcode")})
                         log("bot opened %s %s %s ticket=%s" % (_o["side"], _o["volume"], broker_symbol, _ord.get("ticket")))
                     # First-order verify: re-read positions on the same
@@ -606,7 +606,7 @@ def bot_cycle(pool: TerminalPool) -> None:
                                 _matched += 1
                         order_verify = {"ok": _matched >= len(opened_orders),
                                         "expected": len(opened_orders), "matched": _matched,
-                                        "newTickets": [p.get("ticket") for p in _new_pos],
+                                        "newTickets": [p.get("ticket") for p in _new_pos], "comments": [p.get("comment") for p in _new_pos],
                                         "at": _iso_now()}
                     except Exception as _ve:
                         order_verify = {"ok": None, "expected": len(opened_orders),
