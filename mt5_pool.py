@@ -251,7 +251,13 @@ class TerminalPool:
             raise Mt5Error("Account identity mismatch: terminal is %s, expected ***%s/%s; order blocked" % (actual, str(credentials.get("login"))[-3:], credentials.get("server")), "account_mismatch")
 
     # ---------------------------------------------------------------- session
-    def connect(self, credentials: Dict[str, Any]) -> Dict[str, Any]:
+    def connect(self, credentials: Dict[str, Any], fast: bool = False) -> Dict[str, Any]:
+        # fast=True is ONLY for idle balance refreshes that need a
+        # terminal switch: fewer/shorter initialize attempts and no
+        # second direct round, so one idle switch is bounded well under
+        # the worker's cycle-stale limit instead of ~9+ min worst case.
+        # Identity verification (_identity_ok/_verify_identity) is
+        # identical in both modes; trading always uses fast=False.
         if self.dry_run:
             self.current = dict(credentials)
             self.connected_at = time.time()
@@ -280,12 +286,12 @@ class TerminalPool:
             proves works). Attach-only + mt5.login hangs IPC on some
             brokers (JustMarkets generic terminal)."""
             ok = False
-            for attempt in range(4):
+            for attempt in range(1 if fast else 4):
                 try:
                     ok = mt5.initialize(path=TERMINAL_PATH, login=int(credentials.get("login")),
                                         password=str(credentials.get("password") or ""),
                                         server=str(credentials.get("server") or ""),
-                                        timeout=60000, portable=True)
+                                        timeout=30000 if fast else 60000, portable=True)
                 except Exception as exc:
                     print("[mt5-pool] direct initialize exception=%s" % exc, flush=True)
                     ok = False
@@ -305,7 +311,7 @@ class TerminalPool:
         # Attach to terminal mt5_boot logged in via start.ini (direct
         # initialize login IPC-times-out on JustMarkets; ini route works).
         try:
-            if mt5.initialize(path=TERMINAL_PATH, timeout=20000, portable=True):
+            if mt5.initialize(path=TERMINAL_PATH, timeout=10000 if fast else 20000, portable=True):
                 ai = mt5.account_info(); ti = mt5.terminal_info()
                 print("[mt5-pool] attach account=%s server=%s trade_allowed=%s" % (
                     getattr(ai, "login", None), getattr(ai, "server", None),
@@ -349,7 +355,7 @@ class TerminalPool:
             print("[mt5-pool] direct failed, restarting terminal with experts config", flush=True)
             ok = self._restart_with_experts(credentials)
             print("[mt5-pool] restart result=%s" % ok, flush=True)
-            if not ok:
+            if not ok and not fast:
                 try: mt5.shutdown()
                 except Exception: pass
                 ok = _direct()
@@ -417,7 +423,7 @@ class TerminalPool:
         except Exception:
             return []
 
-    def _ensure(self, credentials: Dict[str, Any]) -> None:
+    def _ensure(self, credentials: Dict[str, Any], fast: bool = False) -> None:
         if self.dry_run:
             self.current = dict(credentials)
             return
@@ -433,7 +439,7 @@ class TerminalPool:
             self._symbol_cache.clear()
             self._symbol_rows_cache = None
             self._symbol_rows_at = 0.0
-        self.connect(credentials)
+        self.connect(credentials, fast=fast)
         self._verify_identity(credentials)
 
     def _terminal_info(self) -> Dict[str, Any]:
@@ -453,8 +459,8 @@ class TerminalPool:
         }
 
     # ---------------------------------------------------------------- reads
-    def account(self, credentials: Dict[str, Any]) -> Dict[str, Any]:
-        self._ensure(credentials)
+    def account(self, credentials: Dict[str, Any], fast: bool = False) -> Dict[str, Any]:
+        self._ensure(credentials, fast=fast)
         if self.dry_run:
             return self._dry_account(credentials)
         info = mt5.account_info()
