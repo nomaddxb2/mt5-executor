@@ -2,16 +2,23 @@ name: mt5-heartbeat-diag
 on: {workflow_dispatch: {}}
 permissions: {contents: read}
 jobs:
-  diag:
-    runs-on: ubuntu-latest
+  diag-win:
+    runs-on: windows-latest
     timeout-minutes: 5
     steps:
-      - shell: bash
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.11'}
+      - run: pip install -r requirements.txt
+      - shell: pwsh
         env:
           MT5_API_URL: https://mt5-bridge.kagujjestream.workers.dev
           MT5_WORKER_SECRET: ${{ secrets.MT5_WORKER_SECRET }}
+          MT5_WORKER_ID: diag-win-${{ github.run_id }}
+          MT5_SHARD: '0'
+          MT5_SHARDS: '1'
+          PYTHONIOENCODING: utf-8
+          PYTHONUTF8: '1'
         run: |
-          set -x
-          curl -sS -m 60 -w '\nHTTP %{http_code} time %{time_total}\n' -X POST "$MT5_API_URL/v1/worker/heartbeat" -H "X-Worker-Secret: $MT5_WORKER_SECRET" -H 'Content-Type: application/json' -d "{\"workerId\":\"diag-${{ github.run_id }}\",\"shard\":0,\"shards\":1,\"version\":\"diag\",\"models\":[\"cross106\"],\"dryRun\":true}"
-          curl -sS -m 60 "$MT5_API_URL/v1/health" | head -c 2000; echo
-          python3 -c "import requests,os; r=requests.post(os.environ['MT5_API_URL']+'/v1/worker/heartbeat',headers={'X-Worker-Secret':os.environ['MT5_WORKER_SECRET']},json={'workerId':'diag-py-${{ github.run_id }}','shard':0,'shards':1,'version':'diag','models':['cross106'],'dryRun':True},timeout=60); print('py',r.status_code,r.text[:500])"
+          python -c "import os,requests; print('api',os.environ.get('MT5_API_URL'),'secret_len',len(os.environ.get('MT5_WORKER_SECRET') or '')); r=requests.post(os.environ['MT5_API_URL']+'/v1/worker/heartbeat',headers={'X-Worker-Secret':os.environ['MT5_WORKER_SECRET'],'Content-Type':'application/json','User-Agent':'mt5-bridge-worker/1.2.1'},json={'workerId':os.environ['MT5_WORKER_ID'],'shard':0,'shards':1,'version':'diag-win','models':['cross106'],'dryRun':True},timeout=25); print(r.status_code,r.text[:600])"
+          python -c "import mt5_worker as w; print('module api',w.API,'secret_len',len(w.SECRET or ''),'worker',w.WORKER_ID,'models',list(w.MODELS))"
