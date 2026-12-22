@@ -10,6 +10,10 @@ on:
         description: 'Server substring to test (e.g. justmarkets)'
         required: false
         default: 'justmarkets'
+      login_suffix:
+        description: 'Optional login suffix to target one account (e.g. 067)'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -83,6 +87,7 @@ jobs:
           MT5_API_URL: https://mt5-bridge.kagujjestream.workers.dev
           MT5_WORKER_SECRET: ${{ secrets.MT5_WORKER_SECRET }}
           MT5_DIAG_SERVER_MATCH: ${{ inputs.server_match }}
+          MT5_DIAG_LOGIN_SUFFIX: ${{ inputs.login_suffix }}
           PYTHONIOENCODING: utf-8
           PYTHONUTF8: '1'
         run: python mt5_attach_diag.py
