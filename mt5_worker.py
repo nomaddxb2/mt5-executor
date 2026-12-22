@@ -166,9 +166,87 @@ BOT_MAGICS = {k:v["magic"] for k,v in MODELS.items()}
 BOT_TIMEFRAMES = {"bot1":"M15","bot2":"M5","axiom":"M5","m27":"M15","lightning":"H1","rr13":"M15","cross106":"M15"}
 BOT_CYCLE_COUNT = 0
 _BOT_CACHE = {}  # account_id -> (ts, hist, closes)
+WORKER_VERSION = "1.2.0"
+IDLE_BALANCE_MAX_AGE_SECONDS = 45.0
 
 def _iso_now():
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+def _parse_iso(value):
+    """Parse an ISO timestamp to epoch seconds; None if absent/unparseable."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    try:
+        dt = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+    except Exception:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+def _balance_fields(acc):
+    return {
+        "balance": acc.get("balance"),
+        "equity": acc.get("equity"),
+        "freeMargin": acc.get("freeMargin"),
+        "margin": acc.get("margin"),
+        "marginLevel": acc.get("marginLevel"),
+        "accountCurrency": acc.get("currency") or acc.get("accountCurrency"),
+        "balanceAsOf": _iso_now(),
+        "balanceError": None,
+    }
+
+def _fetch_balance(pool, creds):
+    """Fetch account balance on the SAME terminal/identity as trading.
+
+    pool.account() goes through pool._ensure(), which reconnects and
+    strictly verifies login+server, so the balance can never be read from
+    another account's terminal session. Returns (fields, error): on
+    success fields is the full balance set; on failure fields only carries
+    balanceError so callers merge it over (preserving) the last good
+    balance instead of blanking it.
+    """
+    try:
+        with POOL_LOCK:
+            acc = pool.account(creds) or {}
+        if not isinstance(acc, dict) or acc.get("balance") is None:
+            raise RuntimeError("account balance unavailable")
+        # Belt-and-braces identity check on top of pool._ensure().
+        if acc.get("login") is not None and creds.get("login") is not None \
+                and str(acc.get("login")) != str(creds.get("login")):
+            raise RuntimeError("account identity mismatch on balance read; balance blocked")
+        if acc.get("server") and creds.get("server") \
+                and str(acc.get("server")).strip().lower() != str(creds.get("server")).strip().lower():
+            raise RuntimeError("account identity mismatch on balance read; balance blocked")
+        return _balance_fields(acc), None
+    except Exception as e:
+        return {"balanceError": str(e)[:300]}, str(e)[:300]
+
+def _model_of(cfg):
+    """(model, known): missing/empty defaults to bot1; anything else must
+    be a known model or it is reported unknown (never BOT 1 fallback)."""
+    raw = cfg.get("botModel")
+    if raw is None or str(raw).strip() == "":
+        return "bot1", True
+    model = str(raw).strip().lower()
+    return model, model in BOT_MAGICS
+
+def _idle_balance_due(state, now_ts=None):
+    """Idle account needs a balance-only refresh when one was requested or
+    the last good balance is missing/older than the max age. A recent
+    failed attempt also counts for staleness (unless explicitly
+    requested) so one broken account cannot monopolise the single
+    per-cycle idle slot and starve the rest."""
+    if state.get("balanceRefreshRequestedAt"):
+        return True
+    now_ts = time.time() if now_ts is None else now_ts
+    stamps = [t for t in (_parse_iso(state.get("balanceAsOf")),
+                          _parse_iso(state.get("balanceRefreshAttemptedAt"))) if t is not None]
+    if not stamps:
+        return True
+    return (now_ts - max(stamps)) > IDLE_BALANCE_MAX_AGE_SECONDS
 
 def bot_cycle(pool: TerminalPool) -> None:
     global BOT_CYCLE_COUNT
@@ -177,22 +255,124 @@ def bot_cycle(pool: TerminalPool) -> None:
         rows = api("/v1/worker/bot/accounts", body={"shard": SHARD, "shards": SHARDS}, timeout=30).get("accounts") or []
     except Exception as e:
         log("bot accounts failed: %s" % e); return
+    # workerAccounts returns ALL connected accounts: enabled/command rows
+    # run the full bot cycle first; idle rows only get a staggered
+    # balance-only refresh (max 1 per cycle) so they never starve trading.
+    def _row_key(r):
+        c = r.get("config") or {}; s = r.get("state") or {}
+        if c.get("enabled") or c.get("command"):
+            return (0, 0, 0.0)
+        return (1, 0 if s.get("balanceRefreshRequestedAt") else 1,
+                _parse_iso(s.get("balanceAsOf")) or 0.0)
+    rows = sorted(rows, key=_row_key)
     seen = set()
+    idle_refreshed = False
     for row in rows:
         cfg = row.get("config") or {}; account_id = row.get("accountId"); state = row.get("state") or {}
         creds = row.get("credentials") or {}
         if not account_id or account_id in seen: continue
         seen.add(account_id)
+        balance_fields = {}
+        bot_model, model_known = _model_of(cfg)
         try:
+            if not cfg.get("enabled") and not cfg.get("command"):
+                # Idle: balance-only refresh when requested or stale.
+                if idle_refreshed or not _idle_balance_due(state):
+                    continue
+                idle_refreshed = True
+                balance_fields, bal_err = _fetch_balance(pool, creds)
+                new_state = dict(state)
+                new_state.pop("disableBot", None); new_state.pop("commandAck", None)
+                new_state.update(balance_fields)
+                if new_state.get("accountCurrency") is None and state.get("accountCurrency"):
+                    new_state["accountCurrency"] = state["accountCurrency"]
+                new_state.update({
+                    "status": "stopped" if model_known else "blocked",
+                    "blocked": not model_known,
+                    "balanceRefreshRequestedAt": None,
+                    "balanceRefreshAttemptedAt": _iso_now(),
+                })
+                if not model_known:
+                    new_state.update({"reason": "unknown_bot_model", "botModel": bot_model,
+                                      "error": "Unknown bot model '%s' — bot blocked, no orders opened." % bot_model})
+                elif bal_err is None:
+                    new_state["error"] = None
+                try:
+                    api("/v1/worker/bot/state", body={"accountId": account_id, "userId": row.get("userId"),
+                        "state": new_state}, timeout=20)
+                except Exception as e:
+                    log("idle balance state post failed for %s: %s" % (account_id, str(e)[:160]))
+                if bal_err is None:
+                    with ACTIVE_LOCK: ACTIVE[account_id] = creds
+                continue
+            if not model_known:
+                # Unknown model: never fall back to BOT 1, never open.
+                # A close_basket command still closes positions matching
+                # cfg.magic (the only magic we can trust for this model).
+                try:
+                    cfg_magic = int(cfg.get("magic")) if cfg.get("magic") else None
+                except Exception:
+                    cfg_magic = None
+                balance_fields, bal_err = _fetch_balance(pool, creds)
+                level = state.get("level", 0); profit = state.get("profit", 0)
+                close_error = None
+                if cfg_magic:
+                    try:
+                        with POOL_LOCK:
+                            targets = [p for p in pool.positions(creds)
+                                       if int(p.get("magic") or 0) == cfg_magic]
+                            level = len(targets)
+                            profit = round(sum(float(p.get("profit") or 0) + float(p.get("swap") or 0)
+                                               for p in targets), 2)
+                            if cfg.get("command") == "close_basket" and not DRY_RUN:
+                                for p in targets:
+                                    pool.close_position(creds, {"ticket": p["ticket"],
+                                        "comment": "♻️KAGUJJE +256707646387💪🏾"})
+                                log("unknown-model close_basket closed %s positions magic=%s"
+                                    % (len(targets), cfg_magic))
+                    except Exception as e:
+                        close_error = str(e)[:300]
+                is_close = cfg.get("command") == "close_basket"
+                new_state = dict(state)
+                new_state.pop("disableBot", None); new_state.pop("commandAck", None)
+                new_state.update(balance_fields)
+                if new_state.get("accountCurrency") is None and state.get("accountCurrency"):
+                    new_state["accountCurrency"] = state["accountCurrency"]
+                new_state.update({
+                    "status": "stopped" if (is_close and not close_error) else "blocked",
+                    "blocked": True, "reason": "unknown_bot_model",
+                    "botModel": bot_model, "magic": cfg_magic,
+                    "error": close_error or ("Unknown bot model '%s' — bot blocked, no orders opened. "
+                                             "Choose a supported model." % bot_model),
+                    "lastAction": "close_basket" if is_close else "none",
+                    "level": level, "profit": profit, "lastCycleAt": _iso_now(),
+                    "balanceRefreshRequestedAt": None,
+                    "balanceRefreshAttemptedAt": _iso_now(),
+                    "verifiedLogin": "***" + str(creds.get("login"))[-3:],
+                    "verifiedServer": creds.get("server"), "shard": SHARD,
+                })
+                if is_close and not close_error:
+                    new_state["commandAck"] = "close_basket"; new_state["disableBot"] = True
+                try:
+                    api("/v1/worker/bot/state", body={"accountId": account_id, "userId": row.get("userId"),
+                        "state": new_state}, timeout=20)
+                except Exception as e:
+                    log("blocked state post failed for %s: %s" % (account_id, str(e)[:160]))
+                if bal_err is None:
+                    with ACTIVE_LOCK: ACTIVE[account_id] = creds
+                continue
             try:
                 api("/v1/worker/bot/state", body={"accountId": account_id, "userId": row.get("userId"),
                     "state": dict(state, status="connecting", error=None, lastCycleAt=_iso_now())}, timeout=15)
             except Exception:
                 pass
             symbol_req = cfg.get("symbol") or "BTCUSDm"
-            _m=str(cfg.get("botModel") or "bot1").lower(); bot_model=_m if _m in BOT_MAGICS else "bot1"
             bot_magic = BOT_MAGICS[bot_model]
             with POOL_LOCK:
+                # Balance every cycle, same terminal/identity as trading.
+                balance_fields, bal_err = _fetch_balance(pool, creds)
+                if bal_err:
+                    log("balance fetch failed for %s: %s" % (account_id, bal_err[:160]))
                 _pr = pool.prices(creds, [symbol_req]); pr = _pr.get("prices") or []
                 if not pr:
                     _errs=_pr.get("errors") or []
@@ -250,7 +430,7 @@ def bot_cycle(pool: TerminalPool) -> None:
                 cfg2["_closedDeals"]=_cd
                 if bot_model=="cross106" and not positions:
                     try:
-                        _acc=pool.account(creds); cfg2["_freeMargin"]=float(_acc.get("freeMargin") or 0)
+                        cfg2["_freeMargin"]=float(balance_fields.get("freeMargin") or state.get("freeMargin") or 0)
                         cfg2["_marginPerLotBuy"]=pool.margin_calc(creds,broker_symbol,"buy",1.0,float(pr[0]["ask"]))
                         cfg2["_marginPerLotSell"]=pool.margin_calc(creds,broker_symbol,"sell",1.0,float(pr[0]["bid"]))
                     except Exception as _me: log("cross margin calc failed: %s" % str(_me)[:120])
@@ -294,6 +474,15 @@ def bot_cycle(pool: TerminalPool) -> None:
                               "realizedToday": round(realized_today, 2), "realizedSession": round(realized, 2), "lastAction": action, "side": decision.get("side"), "volume": decision.get("volume"),
                               "analysis": decision.get("analysis"), "dailyTarget": cfg.get("dailyTargetProfitUsd"), "gridStepUsd": decision.get("gridStepUsd"),
                               "botModel": bot_model, "magic": bot_magic, "verifiedLogin": "***"+str(creds.get("login"))[-3:], "verifiedServer": creds.get("server"), "shard": SHARD, "resolvedSymbol": broker_symbol, "requestedSymbol": symbol_req, "accountCurrency": pr[0].get("accountCurrency"), "isCent": pr[0].get("isCent"), "currencyScale": _scale, "contractSize": pr[0].get("contractSize"), "volumeMin": pr[0].get("volumeMin"), "volumeStep": pr[0].get("volumeStep"), "volumeMax": pr[0].get("volumeMax"), "tickSize": pr[0].get("tickSize"), "tickValue": pr[0].get("tickValue"), "lastCycleAt": _iso_now(), "error": None, "configRunId": cfg.get("runId"),  "trailActive": decision.get("trailActive"), "trailBasketKey": decision.get("trailBasketKey"), "trailPeak": decision.get("trailPeak"), "trailFloor": decision.get("trailFloor"), "trailTrigger": decision.get("trailTrigger"), "trailSlPrice": decision.get("trailSlPrice"), "pair": cfg.get("pair"), "rrNextLot": decision.get("rrNextLot", state.get("rrNextLot")), "rrStreak": decision.get("rrStreak", state.get("rrStreak")), "rrLastTicket": decision.get("rrLastTicket", state.get("rrLastTicket")), "rrRiskUsd": decision.get("rrRiskUsd", state.get("rrRiskUsd")), "crossRunId": decision.get("crossRunId", state.get("crossRunId")), "crossBuyLot": decision.get("crossBuyLot", state.get("crossBuyLot")), "crossSellLot": decision.get("crossSellLot", state.get("crossSellLot")), "crossBuyDeficit": decision.get("crossBuyDeficit", state.get("crossBuyDeficit")), "crossSellDeficit": decision.get("crossSellDeficit", state.get("crossSellDeficit")), "crossPyramidDone": decision.get("crossPyramidDone", state.get("crossPyramidDone")), "crossLastEntryAt": decision.get("crossLastEntryAt", state.get("crossLastEntryAt")), "crossProcessedDeals": decision.get("crossProcessedDeals", state.get("crossProcessedDeals"))})
+            # Balance fetched this cycle (same terminal); on failure this
+            # only carries balanceError and the last good balance in
+            # new_state (copied from state) is preserved.
+            new_state.update(balance_fields)
+            if new_state.get("accountCurrency") is None:
+                new_state["accountCurrency"] = pr[0].get("accountCurrency") or state.get("accountCurrency")
+            new_state["blocked"] = bool(decision.get("blocked"))
+            new_state["balanceRefreshRequestedAt"] = None
+            new_state["balanceRefreshAttemptedAt"] = _iso_now()
             if decision.get("commandAck"): new_state["commandAck"] = decision["commandAck"]
             if decision.get("disableBot"): new_state["disableBot"] = True; new_state["status"] = "stopped"
             api("/v1/worker/bot/state", body={"accountId": account_id, "userId": row.get("userId"), "state": new_state}, timeout=30)
@@ -303,8 +492,13 @@ def bot_cycle(pool: TerminalPool) -> None:
         except Exception as e:
             log("bot cycle failed: %s" % str(e)[:200])
             try:
+                err_state = dict({k:v for k,v in state.items() if k not in ("disableBot","commandAck")},
+                                 status="error", error=str(e)[:300], lastCycleAt=_iso_now())
+                err_state.update(balance_fields)
+                if err_state.get("accountCurrency") is None and state.get("accountCurrency"):
+                    err_state["accountCurrency"] = state["accountCurrency"]
                 api("/v1/worker/bot/state", body={"accountId": account_id, "userId": row.get("userId"),
-                    "state": dict({k:v for k,v in state.items() if k not in ("disableBot","commandAck")}, status="error", error=str(e)[:300], lastCycleAt=_iso_now())}, timeout=20)
+                    "state": err_state}, timeout=20)
             except Exception:
                 pass
 
@@ -327,7 +521,9 @@ def heartbeat_loop(pool: TerminalPool) -> None:
                     "shard": SHARD,
                     "shards": SHARDS,
                     "accounts": accounts,
-                    "version": "1.1.0",
+                    "version": WORKER_VERSION,
+                    "models": list(MODELS),
+                    "gitSha": os.environ.get("GITHUB_SHA") or None,
                     "dryRun": DRY_RUN,
                 },
             )
