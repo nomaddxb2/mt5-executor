@@ -30,7 +30,7 @@ POLL = float(os.environ.get("MT5_POLL_SECONDS", "5"))
 SNAPSHOT_INTERVAL = float(os.environ.get("MT5_SNAPSHOT_SECONDS", "1"))
 DRY_RUN = os.environ.get("MT5_DRY_RUN") == "1"
 
-HEADERS = {"X-Worker-Secret": SECRET, "Content-Type": "application/json"}
+HEADERS = {"X-Worker-Secret": SECRET, "Content-Type": "application/json", "User-Agent": "mt5-bridge-worker/1.2.1"}
 WAKE = threading.Event()
 STOP = threading.Event()
 ACTIVE: Dict[str, Dict[str, Any]] = {}
@@ -166,7 +166,7 @@ BOT_MAGICS = {k:v["magic"] for k,v in MODELS.items()}
 BOT_TIMEFRAMES = {"bot1":"M15","bot2":"M5","axiom":"M5","m27":"M15","lightning":"H1","rr13":"M15","cross106":"M15"}
 BOT_CYCLE_COUNT = 0
 _BOT_CACHE = {}  # account_id -> (ts, hist, closes)
-WORKER_VERSION = "1.2.0"
+WORKER_VERSION = "1.2.1"
 IDLE_BALANCE_MAX_AGE_SECONDS = 45.0
 
 def _iso_now():
@@ -509,12 +509,13 @@ def bot_loop(pool: TerminalPool) -> None:
         STOP.wait(5)
 
 
-def heartbeat_loop(pool: TerminalPool) -> None:
+def heartbeat_loop(pool=None) -> None:
+    ok = 0
     while not STOP.is_set():
         try:
             with ACTIVE_LOCK:
                 accounts = list(ACTIVE.keys())
-            api(
+            row = api(
                 "/v1/worker/heartbeat",
                 body={
                     "workerId": WORKER_ID,
@@ -526,7 +527,11 @@ def heartbeat_loop(pool: TerminalPool) -> None:
                     "gitSha": os.environ.get("GITHUB_SHA") or None,
                     "dryRun": DRY_RUN,
                 },
+                timeout=25,
             )
+            ok += 1
+            if ok == 1:
+                log("heartbeat registered worker=%s models=%s lastSeenAt=%s" % (WORKER_ID, ",".join(MODELS), row.get("lastSeenAt")))
         except Exception as e:
             log("heartbeat failed: %s" % e)
         STOP.wait(20)
@@ -615,12 +620,15 @@ def main() -> int:
     if not API or not SECRET:
         log("MT5_API_URL and MT5_WORKER_SECRET are required")
         return 2
-    pool = TerminalPool(dry_run=DRY_RUN)
     log(
         "starting worker=%s shard=%s/%s duration=%ss dryRun=%s api=%s"
         % (WORKER_ID, SHARD, SHARDS, DURATION, DRY_RUN, API)
     )
-    threading.Thread(target=heartbeat_loop, args=(pool,), daemon=True).start()
+    # Heartbeat FIRST, before terminal pool/bot cycle: registration must
+    # never wait on MT5 attach (a hung terminal hid live workers and
+    # cross106 recognition on the Cloudflare bridge).
+    threading.Thread(target=heartbeat_loop, daemon=True).start()
+    pool = TerminalPool(dry_run=DRY_RUN)
     threading.Thread(target=snapshot_loop, args=(pool,), daemon=True).start()
     threading.Thread(target=realtime_loop, daemon=True).start()
 
