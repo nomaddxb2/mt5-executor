@@ -480,6 +480,15 @@ class TerminalPool:
             "mode": "live",
         }
 
+    def margin_calc(self, credentials: Dict[str, Any], symbol: str, side: str, volume: float, price: float) -> float:
+        self._ensure(credentials)
+        self._verify_identity(credentials)
+        if self.dry_run or mt5 is None:
+            return 0.0
+        m = mt5.order_calc_margin(mt5.ORDER_TYPE_BUY if side == "buy" else mt5.ORDER_TYPE_SELL,
+                                  symbol, float(volume), float(price))
+        return float(m or 0)
+
     def positions(self, credentials: Dict[str, Any]) -> List[Dict[str, Any]]:
         self._ensure(credentials)
         if self.dry_run:
