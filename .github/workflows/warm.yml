@@ -1,3 +1,14 @@
+# PROPOSED replacement for nomaddxb2/mt5-executor:.github/workflows/warm.yml
+# NOT LIVE. Pushing this file is a deploy and needs explicit approval.
+# Changes vs live (2026-12-22): schedule backstop every 3h (was 6h, aligned
+# with expiry), job timeout 355m (was 350m: setup + 345m worker could hit
+# the timeout and skip the in-job chain step), chain moved to its own
+# always() job after all shards (was a step in shard 0 only). Primary
+# chaining is now the worker's /v1/worker/chain-request at T-15m, which
+# pre-queues the successor behind the per-shard concurrency group.
+# Concurrency stays per-shard: NO overlap until a real lease/fencing
+# token exists in the bridge store (Supabase Storage has no CAS), or two
+# generations would run the same bot account and duplicate orders.
 name: mt5-warm
 
 on:
@@ -5,7 +16,7 @@ on:
     types: [mt5-warm, mt5-job]
   workflow_dispatch:
   schedule:
-    - cron: '0 */6 * * *'
+    - cron: '17 */3 * * *'
 
 permissions:
   contents: read
@@ -26,7 +37,15 @@ jobs:
           MT5_MAX_WORKERS: ${{ vars.MT5_MAX_WORKERS || '4' }}
         run: |
           set -euo pipefail
-          count=$(curl -fsS -X POST "$MT5_API_URL/v1/worker/bot/accounts"             -H "X-Worker-Secret: $MT5_WORKER_SECRET"             -H 'Content-Type: application/json'             -d '{"shard":0,"shards":1}' | jq -r '.count // 0' || echo 0)
+          # NOTE: count = ALL live accounts (idle included), clamped
+          # 1..MT5_MAX_WORKERS. Shard count changing between generations
+          # remaps accounts (pos % shards) and can land an account on a
+          # shard whose terminal was booted for another broker.
+          count=$(curl -fsS -X POST "$MT5_API_URL/v1/worker/bot/accounts" \
+            -H "X-Worker-Secret: $MT5_WORKER_SECRET" \
+            -H 'Content-Type: application/json' \
+            -d '{"shard":0,"shards":1}' \
+            | python3 -c 'import json,sys; print(len(json.load(sys.stdin).get("accounts") or []))')
           if ! [[ "$count" =~ ^[0-9]+$ ]]; then count=0; fi
           max=${MT5_MAX_WORKERS:-4}
           if ! [[ "$max" =~ ^[0-9]+$ ]]; then max=4; fi
@@ -47,7 +66,7 @@ jobs:
       matrix:
         shard: ${{ fromJSON(needs.plan.outputs.shards) }}
     runs-on: windows-latest
-    timeout-minutes: 350
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
 
@@ -84,8 +103,6 @@ jobs:
             $url = 'https://download.mql5.com/cdn/web/just.global.markets/mt5/justmarkets5setup.exe'
             $broker = 'justmarkets'
           } else {
-            # Any other broker: generic MetaQuotes terminal,
-            # server resolved by name at login (not Exness-branded build).
             $key = 'mt5-metaquotes-generic-20261221'
             $url = 'https://download.mql5.com/cdn/web/metaquotes.ltd/mt5/mt5setup.exe'
             $broker = 'generic'
@@ -165,6 +182,7 @@ jobs:
           PYTHONIOENCODING: utf-8
           PYTHONUTF8: '1'
           MT5_DURATION_SECONDS: '20700'
+          MT5_CHAIN_LEAD_SECONDS: '900'
           MT5_SUPABASE_URL: ${{ secrets.MT5_SUPABASE_URL }}
           MT5_SUPABASE_KEY: ${{ secrets.MT5_SUPABASE_KEY }}
           MT5_DRY_RUN: ${{ vars.MT5_DRY_RUN || '0' }}
@@ -174,15 +192,25 @@ jobs:
           MT5_ORDERFLOW: '1'
         run: python mt5_worker.py
 
+  # Backstop chain only. Primary chaining is the worker's chain-request
+  # at T-15m (successor already queued). A separate always() job survives
+  # a warm-job timeout/cancel that would skip an in-job step; it does not
+  # run if the whole workflow is cancelled manually (intended stop).
+  chain:
+    needs: warm
+    if: ${{ always() && vars.MT5_WARM_ENABLED != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
       - name: Chain next warm run
-        if: ${{ always() && matrix.shard == 0 && vars.MT5_WARM_ENABLED != 'false' }}
-        shell: pwsh
+        shell: bash
         env:
           MT5_DISPATCH_TOKEN: ${{ secrets.MT5_DISPATCH_TOKEN }}
         run: |
-          $headers = @{
-            Authorization = "Bearer $env:MT5_DISPATCH_TOKEN"
-            Accept = 'application/vnd.github+json'
-          }
-          $body = @{ event_type = 'mt5-warm' } | ConvertTo-Json
-          Invoke-RestMethod -Method Post -Uri "https://api.github.com/repos/${{ github.repository }}/dispatches" -Headers $headers -Body $body -ContentType 'application/json'
+          set -euo pipefail
+          curl -fsS -X POST "https://api.github.com/repos/${{ github.repository }}/dispatches" \
+            -H "Authorization: Bearer $MT5_DISPATCH_TOKEN" \
+            -H 'Accept: application/vnd.github+json' \
+            -H 'Content-Type: application/json' \
+            -d '{"event_type":"mt5-warm","client_payload":{"reason":"chain-backstop"}}'
+          echo "dispatched mt5-warm (backstop)"
