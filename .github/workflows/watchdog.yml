@@ -1,3 +1,8 @@
+# PROPOSED replacement for nomaddxb2/mt5-executor:.github/workflows/watchdog.yml
+# NOT LIVE. Pushing this file is a deploy and needs explicit approval.
+# Changes vs live: keys off readyOnline (fresh bot cycle, not just a live
+# heartbeat child), checks queued/in-progress runs before dispatching,
+# and pre-queues a successor when the current generation ends <15m.
 name: mt5-watchdog
 
 on:
@@ -7,27 +12,60 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Dispatch warm worker if none is online
+      - name: Dispatch warm worker if none ready or successor due
         shell: bash
         env:
           MT5_API_URL: https://mt5-bridge.kagujjestream.workers.dev
           MT5_DISPATCH_TOKEN: ${{ secrets.MT5_DISPATCH_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           health="$(curl -fsS "$MT5_API_URL/v1/health")"
-          online="$(printf '%s' "$health" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("warm",{}).get("online",0))')"
-          echo "warm workers online: $online"
-          if [ "$online" -lt 1 ]; then
-            curl -fsS -X POST "https://api.github.com/repos/${{ github.repository }}/dispatches" \
-              -H "Authorization: Bearer $MT5_DISPATCH_TOKEN" \
-              -H "Accept: application/vnd.github+json" \
-              -H "Content-Type: application/json" \
-              -d '{"event_type":"mt5-warm"}'
-            echo "dispatched mt5-warm"
+          read -r ready successor_due <<EOF
+          $(printf '%s' "$health" | python3 -c '
+          import json,sys
+          from datetime import datetime, timezone
+          h=json.load(sys.stdin); w=h.get("warm") or {}
+          ready=w.get("readyOnline", w.get("online",0))
+          due=0; dl=w.get("earliestDeadlineAt")
+          if dl:
+              try:
+                  left=datetime.fromisoformat(str(dl).replace("Z","+00:00")).timestamp()-datetime.now(timezone.utc).timestamp()
+                  due=1 if 0 < left < 900 else 0
+              except Exception: pass
+          print(ready, due)')
+          EOF
+          echo "ready workers: $ready successor_due: $successor_due"
+          if [ "$ready" -ge 1 ] && [ "$successor_due" -eq 0 ]; then
+            echo "warm and not expiring; nothing to do"; exit 0
           fi
+          # Do not dispatch over a run already starting/queued. When only
+          # a successor is due, a queued run IS that successor.
+          runs="$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" \
+            -H 'Accept: application/vnd.github+json' \
+            "https://api.github.com/repos/${{ github.repository }}/actions/runs?per_page=20")"
+          blocking="$(printf '%s' "$runs" | python3 -c '
+          import json,sys
+          due=sys.argv[1]=="1"
+          rs=[r for r in json.load(sys.stdin).get("workflow_runs",[]) if r.get("name")=="mt5-warm"]
+          if due:
+              print(sum(1 for r in rs if r.get("status")=="queued"))
+          else:
+              print(sum(1 for r in rs if r.get("status") in ("queued","in_progress")))' "$successor_due")"
+          echo "blocking warm runs: $blocking"
+          if [ "$blocking" -ge 1 ]; then
+            echo "warm run already queued/in-progress; nothing to do"; exit 0
+          fi
+          curl -fsS -X POST "https://api.github.com/repos/${{ github.repository }}/dispatches" \
+            -H "Authorization: Bearer $MT5_DISPATCH_TOKEN" \
+            -H 'Accept: application/vnd.github+json' \
+            -H 'Content-Type: application/json' \
+            -d '{"event_type":"mt5-warm","client_payload":{"reason":"watchdog"}}'
+          echo "dispatched mt5-warm"
