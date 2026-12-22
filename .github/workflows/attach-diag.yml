@@ -62,7 +62,7 @@ jobs:
       - name: Read-only attach test (no orders)
         shell: pwsh
         env:
-          MT5_API_URL: ${{ secrets.MT5_API_URL }}
+          MT5_API_URL: https://mt5-bridge.kagujjestream.workers.dev
           MT5_WORKER_SECRET: ${{ secrets.MT5_WORKER_SECRET }}
           MT5_DIAG_SERVER_MATCH: ${{ inputs.server_match }}
           PYTHONIOENCODING: utf-8
